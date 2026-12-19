@@ -10,13 +10,13 @@ This project implements a Delta-Sigma ADC on the AXE5000 development board as pa
 
 There are two available architecture variants:
 
-- **RC-Based ADC** (`rc_adc_top`): A robust, simplified architecture using a 1-bit feedback DAC and an external RC network. This is the **default active design**.
-- **TDC-Based ADC** (`tdc_adc_top`): A Work-In-Progress (WIP) architecture that builds upon the RC design by adding a Time-to-Digital Converter (TDC) to quantize the comparator error. **Note:** This module is currently experimental and primarily contributes noise in its current state.
+- **RC-Based ADC** (`rc_adc_top`): A robust, simplified architecture using a 1-bit feedback DAC and an external RC network. Measured 9.7 ENOB on hardware.
+- **TDC-Based ADC** (`tdc_adc_top`): The same RC-LVDS loop plus a Time-to-Digital Converter that timestamps each comparator crossing and cancels the 1-bit quantisation error. This branch contains a rewrite that reaches 15.5 ENOB in simulation (RC: 12.0 under the same model) and is the **active design on this branch**. It has not yet been measured on hardware; see [TDC-Based ADC](#tdc-based-adc-tdc_adc_top).
 
 ## Key Specifications
 
 - **Resolution**: 16-bit signed output (Q15 format)
-- **Effective Number of Bits (ENOB)**: 9.7 bits
+- **Effective Number of Bits (ENOB)**: 9.7 bits (RC ADC, measured)
 - **Sample Rate**: ~97.7 kSPS (50 MHz / 512 Decimation)
 - **Input Voltage Range**: 0.2V - 1.3V
 - **Tools Used**: Intel Quartus Prime Pro 25.3, Platform Designer
@@ -46,16 +46,16 @@ The design supports two modes of operation, configurable in the top-level VHDL:
 
 ## Configuration & Instantiation
 
-The design uses `axe5000_top.vhd` as the top-level entry point. The default configuration uses the **RC ADC** in **Stream Mode**.
+The design uses `axe5000_top.vhd` as the top-level entry point. The default configuration on this branch uses the **TDC ADC** in **Stream Mode**.
 
 To enable advanced features, edit `sources/axe5000_top.vhd`:
 
-### Switching to TDC ADC (Experimental)
-Comment out the `rc_adc_top` instance and uncomment the `tdc_adc_top` instance block.
+### Switching to the RC ADC
+Comment out the `tdc_adc_top` instance and uncomment the `rc_adc_top` instance block.
 
 ```vhdl
--- i_adc : entity work.rc_adc_top ...
-i_adc : entity work.tdc_adc_top ...
+-- i_adc : entity work.tdc_adc_top ...
+i_adc : entity work.rc_adc_top ...
 ```
 
 ### Enabling Burst Mode
@@ -65,21 +65,121 @@ Uncomment the `adc_capture` instantiation and the associated logic signals (`cap
 
 -   `adc_monitor.py`: Real-time UART monitor and plotter.
     -   Run: `python scripts/adc_monitor.py`
--   `tdc_monitor.py`: Low-level diagnostic tool for TDC codes.
+-   `tdc_monitor.py`: Diagnostic tool for the archived TDC design's monitor packets (not used by the rewrite).
+-   `dsm_model.py`: Behavioural model of the RC and TDC modulators (ENOB, noise and overload studies).
+-   `enob_analysis.py`: Sine-fit SINAD/ENOB of a recorded sample file.
 -   `generate_coefficients.py`: Generates FIR filter coefficients.
 -   `uart_cmd.py`: Command-line utility for FPGA control.
 
 ## Simulation
 
-Simulations are managed via VUnit.
+Simulations are managed via VUnit. `run.py` runs the unit tests and the unified `adc_top_tb`, where
+both ADCs are driven by the same physical analog model (exact RC solution, comparator crossing
+instants predicted to sub-ps, optional comparator noise and delay). Recorded samples are analysed
+with a sine fit and the results are written to `vunit_out/enob_summary.txt`.
 
 ```bash
-python run.py
+pip install vunit_hdl numpy
+VUNIT_SIMULATOR=nvc python3 run.py -p 8        # or Questa: python run.py
 ```
 
 Arguments:
 - `-c`: Enable coverage.
 - `-f`: Fast mode (no waveform visualization).
+
+Simulated ENOB (15 kHz, 0.5 V amplitude, 1024 output samples at 97.656 kS/s):
+
+| Configuration                              | RC ADC | TDC ADC |
+| ------------------------------------------ | ------ | ------- |
+| Ideal comparator                           | 12.0   | 15.5    |
+| Coarse-only TDC (no delay line)            | -      | 13.0    |
+| TDC correction disabled at run time        | -      | 12.0    |
+| 0.5 mV comparator noise, 1 ns delay        | 11.5   | 13.1    |
+| 1 kHz, 0.3 V amplitude                     | 8.2    | 14.4    |
+| 1.28 V peak (near the DAC rail)            | 11.8   | 15.5    |
+| Delay line 25 ps real, 40 ps assumed, auto-cal | -      | 15.5    |
+| Delay line 25 ps real, 40 ps assumed, no auto-cal | -      | 14.9    |
+| Non-uniform taps (every 8th tap 4x slower) | -      | 15.5    |
+| DC error, 0.06 V to 1.24 V                 | < 11 mV | < 0.1 mV |
+
+In hardware the comparator (LVDS receiver) input noise is expected to dominate. That noise is
+sampled at each crossing and is not shaped. Behavioural model (`scripts/dsm_model.py`, thesis RC
+values): 0.5 mV rms -> ~13.8 ENOB, 2 mV -> ~11.9, 6 mV -> ~10.3. The thesis RC measurement
+(9.77 ENOB) implies <= ~6 mV rms of equivalent input noise from all sources.
+The limit comes from the passive RC integrator: its leak lets low-frequency comparator noise
+through almost unattenuated. In the model an active (op-amp) integrator raises the TDC result at
+6 mV from ~10.4 to ~14 ENOB; lowering the output rate gains ~0.5 bit per doubling of `GC_DECIMATION`.
+
+## TDC-Based ADC (`tdc_adc_top`)
+
+Same first-order RC-LVDS loop as `rc_adc_top`, plus a TDC that timestamps every comparator
+transition. Because the integrator state is exactly zero at a crossing, the crossing time gives the
+integrator state at the end of each modulator period. The 1-bit quantisation error (and the RC-leak
+non-linearity) is then cancelled before the CIC:
+
+```
+state:      s[n+1] = (1 - lam) s[n] + b[n] - y              b = +/-1 DAC level, lam = 20 ns / RC
+estimate:   crossing in period n, remaining fraction rho:  s^[n+1] = (b[n] - y^) * rho
+            no crossing:                                   s^[n+1] = (1 - lam) s^[n] + b[n] - y^
+output:     v[n] = b[n] - s^[n+1] + (1 - lam) s^[n]          (~= y, y^ = IIR(v), alpha 2^-GC_YHAT_SHIFT)
+```
+
+TDC errors only enter as a first difference (first-order noise shaped) and constant timing offsets
+cancel, so no start-up calibration or boot sequence is needed.
+
+### Architecture
+```
+Comparator ─┬─> 2-FF sync ─> DAC reg (every 8th 400 MHz cycle) ─> DAC pin ─> RC ─> Comparator
+            └─> tdc_quantizer (coarse edge + delay-line leading run) ─> state estimate ─> v[n]
+                v[n] ─> CIC (400 MHz, CE 50 MHz) ─> toggle CDC ─> FIR EQ ─> FIR LP ─> Output
+```
+
+**Clocking**: 400 MHz `clk_fast` (loop, TDC, correction, CIC; modulator period = 8 cycles),
+100 MHz `clk_sys` (FIR filters). CIC, EQ and LP run 4 bits wider than the output with a single final
+rounding (three separate 16-bit roundings cost ~3 bits).
+
+**Fine code**: the level and event come from the first registered tap. The fine code is the
+leading run of taps that already show the new level, after a majority-of-3 bubble filter. This is the
+bubble-filter idea from the original design, and it is robust to chatter and wide LAB-boundary bins.
+
+**Automatic taps-per-cycle**: with `GC_TDL_AUTO_CAL` the peak fine code, i.e. the number of taps in
+one 2.5 ns cycle, is tracked continuously. It starts at `GC_TDL_TAPS_PER_CYCLE` (a lower bound) and
+climbs only on events landing just above it. A sequential divider then updates the fine gain. No
+boot calibration is needed.
+
+**Generics**:
+- `GC_DECIMATION`: CIC decimation ratio (512 -> 97.656 kS/s)
+- `GC_TDL_LENGTH`: sampled delay-line taps (0 = coarse-only TDC, 2.5 ns, calibration free)
+- `GC_TDL_STRIDE`: sample every Nth carry bit in hardware (4 -> ~30-40 ps per sampled tap)
+- `GC_TDL_TAPS_PER_CYCLE`: sampled taps per 2.5 ns; a lower bound when `GC_TDL_AUTO_CAL` is set
+- `GC_TDL_AUTO_CAL`: track taps/cycle at run time (default true)
+- `GC_YHAT_SHIFT`: input-estimate IIR shift (4; more robust close to the DAC rails than 3)
+- `GC_LEAK_Q16`: RC leak factor `lam * 2^16` (1311 for 1 kOhm / 1 nF)
+- `GC_SIM_TAP_DELAY_PS`, `GC_SIM_WIDE_TAP_EVERY`: simulation-only delay line (keep 0 for synthesis)
+
+**Status outputs** (for SignalTap): `tdc_taps_per_cycle` (measured sampled taps per 2.5 ns) and
+`tdc_tdl_saturated` (the line is shorter than one cycle, so increase `GC_TDL_LENGTH`).
+
+Runtime: `disable_tdc_contrib = '1'` (UART `X`) outputs the plain 1-bit stream for A/B comparison.
+
+### Hardware characterisation
+
+- **Taps per cycle / DNL**: read `tdc_taps_per_cycle` in SignalTap while a signal is applied. For a
+  code-density test, apply an input asynchronous to the 400 MHz clock and histogram the fine code.
+  Bin width is proportional to the count, and the wide bins show the LAB boundaries. Published
+  numbers: Arria 10 carry chains are ~8-9 ps per bit with ~20 bits per LAB (Kuang & Wang,
+  arXiv:1805.12390). Expect roughly 250-500 carry bits per 2.5 ns on Agilex 5, i.e. ~60-125 sampled
+  taps with stride 4.
+- **Carry-chain mapping**: in the Quartus Technology Map Viewer / Chip Planner, `i_tdc` should show
+  arithmetic-mode ALMs in one contiguous LAB column. The fitter resource section should list them as
+  arithmetic ALMs. If `tdc_tdl_saturated` is '1', or taps/cycle is implausible, the chain was broken.
+- **Comparator noise**: on a spare LVDS pair, apply two RC-filtered DC levels and step one of them
+  through the threshold in small steps (use a resistive divider). Count the fraction of '1's. An
+  error-function fit of that S-curve gives the rms noise. In situ, apply a clean DC input (battery
+  plus RC filter), measure the output rms with the TDC correction on and off (`X`), and compare with
+  the model noise sweep.
+
+The previous TDC implementation is kept in `sources/archive/`.
 
 ## Getting Started
 

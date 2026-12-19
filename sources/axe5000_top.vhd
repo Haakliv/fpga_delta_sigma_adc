@@ -4,8 +4,15 @@ use ieee.numeric_std.all;
 
 entity axe5000_top is
   generic(
-    GC_ADC_DECIMATION : positive := 512;
-    GC_UART_BINARY    : boolean  := false
+    GC_ADC_DECIMATION     : positive := 512;
+    GC_UART_BINARY        : boolean  := false;
+    -- TDC delay line: GC_TDC_TDL_LENGTH sampled taps, each GC_TDC_TDL_STRIDE
+    -- carry-chain bits apart (0 taps = coarse-only, 2.5 ns, calibration free).
+    -- Taps per 400 MHz cycle are tracked automatically from this lower bound;
+    -- read tdc_taps_per_cycle / tdc_tdl_saturated (SignalTap) on first bring-up.
+    GC_TDC_TDL_LENGTH     : natural  := 192;
+    GC_TDC_TDL_STRIDE     : positive := 4;
+    GC_TDC_TAPS_PER_CYCLE : positive := 48
   );
   port(
     CLK_25M_C    : in  std_logic;
@@ -41,6 +48,9 @@ architecture rtl of axe5000_top is
   signal uart_tx_ready : std_logic;
 
   signal s_comparator_out : std_logic_vector(0 downto 0);
+
+  signal tdc_taps_per_cycle : unsigned(8 downto 0);
+  signal tdc_tdl_saturated  : std_logic;
   signal w_dac_bit        : std_logic;
 
   -- Capture module signals
@@ -71,9 +81,6 @@ architecture rtl of axe5000_top is
 
   -- Runtime control
   signal disable_tdc_contrib : std_logic := '0';
-  signal negate_tdc_contrib  : std_logic := '0';
-  signal disable_eq_filter   : std_logic := '0';
-  signal disable_lp_filter   : std_logic := '0';
   signal level_trigger_mode  : std_logic := '0';
 
   -- Mode control: Burst vs Stream
@@ -141,67 +148,44 @@ begin
 
   rst <= not rst_n_from_pd;
 
-  -- i_adc : entity work.tdc_adc_top
-  --   generic map(
-  --     GC_DECIMATION => GC_ADC_DECIMATION,
-  --     GC_DATA_WIDTH => C_ADC_DATA_WIDTH,
-  --     GC_TDC_OUTPUT => 16,
-  --     GC_SIM        => false,
-  --     GC_FAST_SIM   => false,
-  --     GC_OPEN_LOOP  => false            -- Normal closed-loop operation
-  --   )
-  --   port map(
-  --     clk_sys             => sysclk_pd,
-  --     clk_tdc             => clk_tdc,
-  --     reset               => rst,
-  --     -- Reference clock
-  --     ref_clock           => clk_dsm,
-  --     -- Comparator input from differential GPIO
-  --     comparator_in       => s_comparator_out(0),
-  --     -- DAC output to external pin (1k + 1nF RC filter, shorted to ANALOG_IN_N)
-  --     dac_out_bit         => w_dac_bit,
-  --     -- Optional trigger input (always enabled for ADC sampling)
-  --     trigger_enable      => '1',
-  --     -- Open-loop test mode (not used in production)
-  --     open_loop_dac_duty  => '0',
-  --     -- Sample output
-  --     sample_data         => adc_sample_data,
-  --     sample_valid        => adc_sample_valid,
-  --     -- Debug outputs (not monitored in production)
-  --     debug_tdc_out       => open,
-  --     debug_tdc_valid     => open,
-  --     -- TDC Monitor outputs (for TDC sanity check/debug)
-  --     tdc_monitor_code    => open,
-  --     tdc_monitor_center  => open,
-  --     tdc_monitor_diff    => open,
-  --     tdc_monitor_dac     => open,
-  --     tdc_monitor_valid   => open,
-  --     -- Runtime control
-  --     disable_tdc_contrib => disable_tdc_contrib,
-  --     negate_tdc_contrib  => negate_tdc_contrib,
-  --     tdc_scale_shift     => "000",
-  --     disable_eq_filter   => disable_eq_filter,
-  --     disable_lp_filter   => disable_lp_filter,
-  --     -- Status
-  --     adc_ready           => open
-  --   );
-
-  i_adc : entity work.rc_adc_top
+  i_adc : entity work.tdc_adc_top
     generic map(
-      GC_DECIMATION => GC_ADC_DECIMATION,
-      GC_DATA_WIDTH => C_ADC_DATA_WIDTH
+      GC_DECIMATION         => GC_ADC_DECIMATION,
+      GC_DATA_WIDTH         => C_ADC_DATA_WIDTH,
+      GC_TDL_LENGTH         => GC_TDC_TDL_LENGTH,
+      GC_TDL_STRIDE         => GC_TDC_TDL_STRIDE,
+      GC_TDL_TAPS_PER_CYCLE => GC_TDC_TAPS_PER_CYCLE
     )
     port map(
-      clk            => clk_dsm,        -- 50 MHz sampling clock
-      clk_fast       => clk_tdc,        -- 400 MHz fast clock
-      clk_sys        => sysclk_pd,      -- 100 MHz system clock
-      reset          => rst,
-      analog_in      => s_comparator_out(0),
-      dac_out        => w_dac_bit,
-      trigger_enable => '1',
-      sample_data    => adc_sample_data,
-      sample_valid   => adc_sample_valid
+      clk_fast            => clk_tdc,   -- 400 MHz loop / TDC clock (modulator = clk_tdc / 8)
+      clk_sys             => sysclk_pd,
+      reset               => rst,
+      analog_in           => s_comparator_out(0),
+      dac_out             => w_dac_bit, -- 1k + 1nF RC integrator
+      trigger_enable      => '1',
+      disable_tdc_contrib => disable_tdc_contrib, -- 'X' over UART: plain 1-bit output
+      sample_data         => adc_sample_data,
+      sample_valid        => adc_sample_valid,
+      tdc_taps_per_cycle  => tdc_taps_per_cycle, -- Status: probe with SignalTap
+      tdc_tdl_saturated   => tdc_tdl_saturated
     );
+
+  -- i_adc : entity work.rc_adc_top
+  --   generic map(
+  --     GC_DECIMATION => GC_ADC_DECIMATION,
+  --     GC_DATA_WIDTH => C_ADC_DATA_WIDTH
+  --   )
+  --   port map(
+  --     clk            => clk_dsm,        -- 50 MHz sampling clock
+  --     clk_fast       => clk_tdc,        -- 400 MHz fast clock
+  --     clk_sys        => sysclk_pd,      -- 100 MHz system clock
+  --     reset          => rst,
+  --     analog_in      => s_comparator_out(0),
+  --     dac_out        => w_dac_bit,
+  --     trigger_enable => '1',
+  --     sample_data    => adc_sample_data,
+  --     sample_valid   => adc_sample_valid
+  --   );
 
   -- p_trigger_sync : process(sysclk_pd)
   -- begin
@@ -250,9 +234,6 @@ begin
 
       if rst = '1' then
         disable_tdc_contrib <= '0';
-        negate_tdc_contrib  <= '0';
-        disable_eq_filter   <= '0';
-        disable_lp_filter   <= '0';
         level_trigger_mode  <= '0';
       -- burst_mode          <= '1';
       -- short_dump_mode     <= '0';
@@ -262,12 +243,6 @@ begin
           case uart_rx_data is
             when x"58" | x"78" =>
               disable_tdc_contrib <= not disable_tdc_contrib;
-            when x"4E" | x"6E" =>
-              negate_tdc_contrib <= not negate_tdc_contrib;
-            when x"45" | x"65" =>
-              disable_eq_filter <= not disable_eq_filter;
-            when x"4C" | x"6C" =>
-              disable_lp_filter <= not disable_lp_filter;
             when x"54" | x"74" =>
               level_trigger_mode <= not level_trigger_mode;
 
