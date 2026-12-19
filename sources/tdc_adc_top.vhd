@@ -19,9 +19,11 @@
 -- constant timing offsets cancel, so no start-up calibration is needed.
 --
 -- ARCHITECTURE:
---   Loop, TDC, correction and CIC run in clk_fast (400 MHz); one modulator
---   period = 8 clk_fast cycles (50 MHz). FIR filters run in clk_sys (100 MHz),
---   decimated samples cross via a toggle synchroniser.
+--   Loop and TDC run in clk_fast (400 MHz); one modulator period = 8 clk_fast
+--   cycles. The last crossing of each period is handed raw to clk_dsm (50 MHz,
+--   phase-locked to clk_fast / 8), where the correction and the CIC process one
+--   period per cycle. FIR filters run in clk_sys (100 MHz); decimated samples
+--   cross via a toggle synchroniser.
 -- ************************************************************************
 
 library ieee;
@@ -46,6 +48,7 @@ entity tdc_adc_top is
   );
   port(
     clk_fast            : in  std_logic; -- 400 MHz loop / TDC clock
+    clk_dsm             : in  std_logic; -- 50 MHz = clk_fast / 8 from the same PLL (correction, CIC)
     clk_sys             : in  std_logic; -- 100 MHz system clock
     reset               : in  std_logic;
     analog_in           : in  std_logic; -- LVDS comparator output
@@ -69,7 +72,7 @@ architecture rtl of tdc_adc_top is
   constant C_IW       : positive := GC_DATA_WIDTH + C_XB; -- CIC/FIR data width
   constant C_A        : integer  := 21845; -- DAC amplitude, CIC maps +/-C_A to full Q15 scale
   constant C_F        : positive := 8;     -- Fractional bits per clk_fast cycle for timing
-  constant C_RHO_W    : positive := 3 + C_F + 2;
+  constant C_RHO_W    : positive := 3 + C_F + 1; -- rho * 8 <= 8 cycles = 2^(3 + C_F)
   constant C_FINE_SH  : positive := 10;
   constant C_FINE_K   : natural  := (2 ** (C_F + C_FINE_SH) + GC_TDL_TAPS_PER_CYCLE / 2) / GC_TDL_TAPS_PER_CYCLE;
   constant C_FQ_MAX   : natural  := 2 ** C_F; -- A detected transition is at most one clk_fast cycle old
@@ -101,34 +104,40 @@ architecture rtl of tdc_adc_top is
   signal div_quo   : unsigned(C_FN_W - 1 downto 0) := (others => '0');
   signal div_num   : unsigned(C_FN_W - 1 downto 0) := (others => '0');
   signal tdl_sat   : std_logic := '0';
+  signal cal_ev    : std_logic := '0';
+  signal cal_ok    : std_logic := '0';
+  signal cal_inc   : std_logic := '0';
+  signal cal_diff  : signed(C_FW downto 0) := (others => '0');
 
-  signal ev_r : std_logic                    := '0';
-  signal ph_r : unsigned(2 downto 0)         := (others => '0');
-  signal b_r  : std_logic                    := '0';
-  signal fq_r : unsigned(C_F + 1 downto 0)   := (others => '0');
-
-  -- Per-period crossing summary
+  -- Last crossing of each period (clk_fast), kept raw: phase, fine code, DAC bit
+  signal ev_r     : std_logic                    := '0';
+  signal ph_r     : unsigned(2 downto 0)         := (others => '0');
+  signal b_r      : std_logic                    := '0';
+  signal fine_r   : unsigned(C_FW - 1 downto 0)  := (others => '0');
   signal acc_flag : std_logic                    := '0';
-  signal acc_rho  : unsigned(C_RHO_W - 1 downto 0) := (others => '0');
-  signal close_p  : std_logic                    := '0';
+  signal acc_ph   : unsigned(2 downto 0)         := (others => '0');
+  signal acc_fine : unsigned(C_FW - 1 downto 0)  := (others => '0');
   signal c_flag   : std_logic                    := '0';
-  signal c_rho    : unsigned(C_RHO_W - 1 downto 0) := (others => '0');
+  signal c_ph     : unsigned(2 downto 0)         := (others => '0');
+  signal c_fine   : unsigned(C_FW - 1 downto 0)  := (others => '0');
   signal c_b      : std_logic                    := '0';
 
-  -- Correction pipeline
-  signal st1, st2, st3, st4, st5 : std_logic := '0';
-  signal flag1, flag2           : std_logic := '0';
-  signal rho1                   : unsigned(C_RHO_W - 1 downto 0) := (others => '0');
-  signal b_a1, b_a2, b_a3       : signed(C_W - 1 downto 0) := (others => '0');
-  signal slope1                 : signed(C_W - 1 downto 0) := (others => '0');
-  signal slope2                 : signed(C_W - 1 downto 0) := (others => '0');
-  signal prod2                  : signed(C_W + C_RHO_W downto 0) := (others => '0');
-  signal sig_next3              : signed(C_W - 1 downto 0) := (others => '0');
-  signal sig                    : signed(C_W - 1 downto 0) := (others => '0');
-  signal leak_sig               : signed(C_W - 1 downto 0) := (others => '0');
-  signal leak_prod              : signed(C_W + 17 downto 0) := (others => '0');
-  signal v4                     : signed(C_W - 1 downto 0) := (others => '0');
-  signal yhat                   : signed(C_W - 1 downto 0) := (others => '0');
+  -- Correction (clk_dsm: one modulator period per cycle)
+  signal rst_dsm  : std_logic;
+  signal d_flag   : std_logic                     := '0';
+  signal d_ph     : unsigned(2 downto 0)          := (others => '0');
+  signal d_fine   : unsigned(C_FW - 1 downto 0)   := (others => '0');
+  signal d_b      : std_logic                     := '0';
+  signal d_gain   : unsigned(C_FN_W - 1 downto 0) := (others => '0');
+  signal f_flag   : std_logic                     := '0';
+  signal f_ph     : unsigned(2 downto 0)          := (others => '0');
+  signal f_b      : std_logic                     := '0';
+  signal f_fq     : unsigned(C_FW + C_FN_W - 1 downto 0) := (others => '0');
+  signal r_flag   : std_logic                     := '0';
+  signal r_b      : std_logic                     := '0';
+  signal r_rho    : unsigned(C_RHO_W - 1 downto 0) := (others => '0');
+  signal sig      : signed(C_W - 1 downto 0)      := (others => '0');
+  signal yhat     : signed(C_W - 1 downto 0)      := (others => '0');
 
   signal disable_s0, disable_s1 : std_logic := '0';
 
@@ -228,13 +237,25 @@ begin
         fine_gain <= to_unsigned(C_FINE_K, C_FN_W);
         div_busy  <= '0';
         tdl_sat   <= '0';
+        cal_ev    <= '0';
+        cal_inc   <= '0';
       else
         -- Climb one tap per event landing just above the estimate; isolated
-        -- outliers (e.g. sub-tap comparator glitches) cannot make it jump
-        if tdc_event = '1' and tdc_fine > fine_peak and tdc_fine <= fine_peak + 8 and tdc_fine < GC_TDL_LENGTH then
-          fine_peak <= fine_peak + 1;
+        -- outliers (e.g. sub-tap comparator glitches) cannot make it jump.
+        -- Two stages for 400 MHz: the difference uses the previous estimate,
+        -- so the cycle after an increment is skipped.
+        cal_ev   <= tdc_event;
+        cal_diff <= signed(resize(tdc_fine, C_FW + 1)) - signed(resize(fine_peak, C_FW + 1));
+        cal_ok   <= '0';
+        if tdc_fine < GC_TDL_LENGTH then
+          cal_ok <= '1';
         end if;
-        if tdc_event = '1' and tdc_fine >= GC_TDL_LENGTH then
+        cal_inc <= '0';
+        if cal_ev = '1' and cal_ok = '1' and cal_inc = '0' and cal_diff >= 1 and cal_diff <= 8 then
+          fine_peak <= fine_peak + 1;
+          cal_inc   <= '1';
+        end if;
+        if cal_ev = '1' and cal_ok = '0' then
           tdl_sat <= '1';
         end if;
         if GC_TDL_AUTO_CAL then
@@ -273,77 +294,79 @@ begin
   tdc_tdl_saturated  <= tdl_sat;
 
   -- ========================================================================
-  -- Crossing time -> remaining fraction of the period (rho, Q3.C_F of a
-  -- period in units of 1/8). A transition seen at the edge ending interval
-  -- j = phase+1 happened 'fine' taps before that edge:
-  --   rho * 8 = (8 - j) + f = (7 - phase) + f
-  -- The last crossing of the period is kept.
+  -- Last crossing of each period (clk_fast). A transition seen at the edge
+  -- ending interval j = phase+1 happened 'fine' taps before that edge; the
+  -- phase, fine code and DAC bit are kept raw and converted in clk_dsm.
+  -- c_* is updated at the last edge of a period and held for the next 8
+  -- clk_fast cycles, i.e. exactly one clk_dsm cycle (same PLL, clk_fast / 8).
   -- ========================================================================
   p_crossing : process(clk_fast)
     variable v_flag : std_logic;
-    variable v_rho  : unsigned(C_RHO_W - 1 downto 0);
-    variable v_fq   : unsigned(C_FW + C_F + C_FINE_SH downto 0);
+    variable v_ph   : unsigned(2 downto 0);
+    variable v_fine : unsigned(C_FW - 1 downto 0);
   begin
     if rising_edge(clk_fast) then
       if rst_fast = '1' then
         ev_r     <= '0';
         acc_flag <= '0';
-        close_p  <= '0';
       else
-        -- Fine time in fractions of a clk_fast cycle
-        ev_r <= tdc_event;
-        ph_r <= unsigned(tdc_tag(2 downto 0));
-        b_r  <= tdc_tag(3);
-        if GC_TDL_LENGTH = 0 then
-          fq_r <= to_unsigned(2 ** (C_F - 1), fq_r'length); -- coarse only: middle of the interval
-        else
-          v_fq := resize(tdc_fine * fine_gain, v_fq'length);
-          v_fq := shift_right(v_fq, C_FINE_SH);
-          if v_fq > C_FQ_MAX then
-            fq_r <= to_unsigned(C_FQ_MAX, fq_r'length);
-          else
-            fq_r <= resize(v_fq, fq_r'length);
-          end if;
-        end if;
+        ev_r   <= tdc_event;
+        ph_r   <= unsigned(tdc_tag(2 downto 0));
+        b_r    <= tdc_tag(3);
+        fine_r <= tdc_fine;
 
-        -- Accumulate the last crossing of the period
         v_flag := acc_flag;
-        v_rho  := acc_rho;
+        v_ph   := acc_ph;
+        v_fine := acc_fine;
         if ev_r = '1' then
           v_flag := '1';
-          v_rho  := shift_left(resize(7 - ph_r, C_RHO_W), C_F) + resize(fq_r, C_RHO_W);
+          v_ph   := ph_r;
+          v_fine := fine_r;
         end if;
 
-        close_p <= '0';
         if ph_r = 7 then
-          close_p  <= '1';
           c_flag   <= v_flag;
-          c_rho    <= v_rho;
+          c_ph     <= v_ph;
+          c_fine   <= v_fine;
           c_b      <= b_r;
           acc_flag <= '0';
         else
           acc_flag <= v_flag;
-          acc_rho  <= v_rho;
+          acc_ph   <= v_ph;
+          acc_fine <= v_fine;
         end if;
       end if;
     end if;
   end process;
 
   -- ========================================================================
-  -- Quantisation-noise cancellation (one result per modulator period)
+  -- Quantisation-noise cancellation (clk_dsm, one modulator period per cycle)
+  --   D: capture the period summary and the tap -> fraction gain
+  --   F: fine code -> fraction of a clk_fast cycle
+  --   R: remaining fraction of the period, rho * 8 = (7 - phase) + f
+  --   then the state / input-estimate recurrence in a single cycle
   -- ========================================================================
-  p_correct : process(clk_fast)
-    variable v_raw : signed(C_W + 1 downto 0);
+  i_reset_sync_dsm : entity work.reset_synchronizer
+    port map(
+      clk       => clk_dsm,
+      async_rst => reset,
+      sync_rst  => rst_dsm
+    );
+
+  p_correct : process(clk_dsm)
+    variable v_fq    : unsigned(C_FW + C_FN_W - 1 downto 0);
+    variable v_b     : signed(C_W - 1 downto 0);
+    variable v_slope : signed(C_W - 1 downto 0);
+    variable v_prod  : signed(C_W + C_RHO_W downto 0);
+    variable v_leakp : signed(C_W + 17 downto 0);
+    variable v_leak  : signed(C_W - 1 downto 0);
+    variable v_next  : signed(C_W - 1 downto 0);
+    variable v_raw   : signed(C_W + 1 downto 0);
+    variable v_out   : signed(C_W - 1 downto 0);
   begin
-    if rising_edge(clk_fast) then
-      if rst_fast = '1' then
-        st1        <= '0';
-        st2        <= '0';
-        st3        <= '0';
-        st4        <= '0';
-        st5        <= '0';
+    if rising_edge(clk_dsm) then
+      if rst_dsm = '1' then
         sig        <= (others => '0');
-        leak_sig   <= (others => '0');
         yhat       <= (others => '0');
         cic_ce     <= '0';
         disable_s0 <= '0';
@@ -352,79 +375,74 @@ begin
         disable_s0 <= disable_tdc_contrib;
         disable_s1 <= disable_s0;
 
-        -- Stage 1: slope of the state during the period
-        st1   <= close_p;
-        flag1 <= c_flag;
-        rho1  <= c_rho;
-        if c_b = '1' then
-          b_a1 <= to_signed(C_A, C_W);
-        else
-          b_a1 <= to_signed(-C_A, C_W);
-        end if;
-        if c_b = '1' then
-          slope1 <= sat(to_signed(C_A, C_W + 1) - yhat, C_W);
-        else
-          slope1 <= sat(to_signed(-C_A, C_W + 1) - yhat, C_W);
-        end if;
+        -- D
+        d_flag <= c_flag;
+        d_ph   <= c_ph;
+        d_fine <= c_fine;
+        d_b    <= c_b;
+        d_gain <= fine_gain;
 
-        -- Stage 2: state ramp from the crossing to the end of the period
-        st2    <= st1;
-        flag2  <= flag1;
-        b_a2   <= b_a1;
-        slope2 <= slope1;
-        prod2  <= slope1 * signed('0' & rho1);
+        -- F
+        f_flag <= d_flag;
+        f_ph   <= d_ph;
+        f_b    <= d_b;
+        f_fq   <= d_fine * d_gain;
 
-        -- Stage 3: state estimate at the end of the period
-        st3  <= st2;
-        b_a3 <= b_a2;
-        if flag2 = '1' then
-          sig_next3 <= sat(shift_right(prod2, 3 + C_F), C_W);
+        -- R
+        r_flag <= f_flag;
+        r_b    <= f_b;
+        if GC_TDL_LENGTH = 0 then
+          v_fq := to_unsigned(2 ** (C_F - 1), v_fq'length); -- coarse only: middle of the interval
         else
-          sig_next3 <= sat(resize(leak_sig, C_W + 1) + slope2, C_W);
-        end if;
-
-        -- Stage 4: corrected sample
-        st4 <= st3;
-        if st3 = '1' then
-          sig   <= sig_next3;
-          v_raw := resize(b_a3, C_W + 2) - sig_next3 + leak_sig;
-          if disable_s1 = '1' then
-            v4 <= b_a3;
-          else
-            v4 <= sat(v_raw, C_W);
+          v_fq := shift_right(f_fq, C_FINE_SH);
+          if v_fq > C_FQ_MAX then
+            v_fq := to_unsigned(C_FQ_MAX, v_fq'length);
           end if;
         end if;
+        r_rho <= shift_left(resize(7 - f_ph, C_RHO_W), C_F) + resize(v_fq, C_RHO_W);
 
-        -- Stage 5: input estimate, CIC input, start leak product
-        st5    <= st4;
-        cic_ce <= '0';
-        if st4 = '1' then
-          yhat      <= sat(resize(yhat, C_W + 2) + shift_right(resize(v4, C_W + 2) - yhat, GC_YHAT_SHIFT), C_W);
-          cic_input <= shift_left(resize(sat(v4, C_CW - C_XB), C_CW), C_XB);
-          cic_ce    <= trigger_enable;
+        -- State estimate at the end of the period, corrected sample, input estimate
+        if r_b = '1' then
+          v_b := to_signed(C_A, C_W);
+        else
+          v_b := to_signed(-C_A, C_W);
         end if;
-        leak_prod <= sig * to_signed(GC_LEAK_Q16, 18);
+        v_slope := sat(resize(v_b, C_W + 1) - yhat, C_W);
+        v_prod  := v_slope * signed('0' & r_rho);
+        v_leakp := sig * to_signed(GC_LEAK_Q16, 18);
+        v_leak  := sig - resize(shift_right(v_leakp, 16), C_W);
+        if r_flag = '1' then
+          v_next := sat(shift_right(v_prod, 3 + C_F), C_W);
+        else
+          v_next := sat(resize(v_leak, C_W + 1) + v_slope, C_W);
+        end if;
+        v_raw := resize(v_b, C_W + 2) - v_next + v_leak;
+        if disable_s1 = '1' then
+          v_out := v_b;
+        else
+          v_out := sat(v_raw, C_W);
+        end if;
 
-        -- Stage 6: (1 - lam) * s_hat for the next period
-        if st5 = '1' then
-          leak_sig <= sig - resize(shift_right(leak_prod, 16), C_W);
-        end if;
+        sig       <= v_next;
+        yhat      <= sat(resize(yhat, C_W + 2) + shift_right(resize(v_out, C_W + 2) - yhat, GC_YHAT_SHIFT), C_W);
+        cic_input <= shift_left(resize(sat(v_out, C_CW - C_XB), C_CW), C_XB);
+        cic_ce    <= trigger_enable;
       end if;
     end if;
   end process;
 
   -- ========================================================================
-  -- CIC sinc^3 decimator (clk_fast, one input per modulator period)
+  -- CIC sinc^3 decimator (clk_dsm, one input per modulator period)
   -- ========================================================================
-  i_cic_fast : entity work.cic_sinc3_decimator
+  i_cic : entity work.cic_sinc3_decimator
     generic map(
       GC_DECIMATION   => GC_DECIMATION,
       GC_INPUT_WIDTH  => C_CW,
       GC_OUTPUT_WIDTH => C_IW
     )
     port map(
-      clk          => clk_fast,
-      reset        => rst_fast,
+      clk          => clk_dsm,
+      reset        => rst_dsm,
       data_in      => '0',
       data_in_wide => cic_input,
       ce           => cic_ce,
@@ -435,10 +453,10 @@ begin
   -- ========================================================================
   -- CDC: toggle synchroniser (output rate ~98 kHz)
   -- ========================================================================
-  p_cic_toggle : process(clk_fast)
+  p_cic_toggle : process(clk_dsm)
   begin
-    if rising_edge(clk_fast) then
-      if rst_fast = '1' then
+    if rising_edge(clk_dsm) then
+      if rst_dsm = '1' then
         cic_toggle    <= '0';
         cic_data_hold <= (others => '0');
       elsif cic_valid_out = '1' then

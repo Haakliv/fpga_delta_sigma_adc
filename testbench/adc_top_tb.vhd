@@ -122,6 +122,7 @@ begin
       )
       port map(
         clk_fast            => clk_fast,
+        clk_dsm             => clk_dsm,
         clk_sys             => clk_sys,
         reset               => reset,
         analog_in           => comp_out,

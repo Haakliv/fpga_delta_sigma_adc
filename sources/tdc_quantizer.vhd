@@ -61,13 +61,16 @@ architecture rtl of tdc_quantizer is
   constant C_FW      : natural := clog2(C_N + 1) + 1;
   constant C_GROUP   : natural := 8;
   constant C_NGROUPS : natural := (C_N + C_GROUP - 1) / C_GROUP;
-  constant C_NPART   : natural := (C_NGROUPS + 3) / 4;
+  constant C_NP1     : positive := maximum(C_NGROUPS, 1);
+  constant C_TREE_LV : natural := clog2(C_NP1); -- Pipelined adder-tree levels over the group counts
+  constant C_LAT     : positive := 4 + C_TREE_LV; -- Stage of the fine code (ev_pipe(1) is stage 1)
   constant C_NB      : natural := C_NGROUPS * C_GROUP; -- Padded line length
 
   subtype T_TAG is std_logic_vector(GC_TAG_WIDTH - 1 downto 0);
-  type T_TAG_PIPE    is array (0 to 6) of T_TAG;
+  type T_TAG_PIPE    is array (0 to C_LAT + 1) of T_TAG;
   type T_GROUP_ARRAY is array (0 to C_NGROUPS) of unsigned(3 downto 0);
-  type T_PART_ARRAY  is array (0 to C_NPART) of unsigned(C_FW - 1 downto 0);
+  type T_PART_ARRAY  is array (0 to C_NP1 - 1) of unsigned(C_FW - 1 downto 0);
+  type T_TREE        is array (0 to C_TREE_LV) of T_PART_ARRAY;
 
   signal s0, s1, s2 : std_logic := '0';
 
@@ -82,10 +85,10 @@ architecture rtl of tdc_quantizer is
   signal match_a  : std_logic_vector(C_NB downto 0)        := (others => '0');
   signal pin_b    : std_logic_vector(C_NB downto 0)        := (others => '0'); -- Intra-group prefix AND
   signal gall_b   : std_logic_vector(C_NGROUPS downto 0)   := (others => '0'); -- Group fully matching
-  signal grp_cnt  : T_GROUP_ARRAY                          := (others => (others => '0'));
-  signal part_sum : T_PART_ARRAY                           := (others => (others => '0'));
-  signal fine_e   : unsigned(C_FW - 1 downto 0)            := (others => '0');
-  signal ev_pipe  : std_logic_vector(0 to 6)               := (others => '0');
+  signal grp_loc  : T_GROUP_ARRAY                          := (others => (others => '0')); -- Ones within each group
+  signal gpre_c   : std_logic_vector(C_NGROUPS downto 0)   := (others => '0'); -- All earlier groups fully matching
+  signal tree     : T_TREE                                 := (others => (others => (others => '0'))); -- tree(0): group counts
+  signal ev_pipe  : std_logic_vector(0 to C_LAT)           := (others => '0');
   signal tag_pipe : T_TAG_PIPE                             := (others => (others => '0'));
 
   attribute altera_attribute : string;
@@ -122,9 +125,11 @@ begin
     g_hw : if GC_SIM_TAP_DELAY_PS = 0 generate
       -- Carry chain: ones + hit. The carry (and therefore NOT sum) follows
       -- 'hit' tap by tap. The all-ones operand comes from a preserved register
-      -- so synthesis cannot constant-fold the adder away.
+      -- so synthesis cannot constant-fold the adder away. It powers up as all
+      -- ones and is never reset: flipping it would move every tap (including
+      -- tap 0) at once and look like a transition through the whole line.
       constant C_CHAIN : positive := C_N * GC_TDL_STRIDE;
-      signal ones_reg : unsigned(C_CHAIN - 1 downto 0) := (others => '0');
+      signal ones_reg : unsigned(C_CHAIN - 1 downto 0) := (others => '1');
       signal hit_vec  : unsigned(C_CHAIN - 1 downto 0);
       signal sum      : unsigned(C_CHAIN - 1 downto 0);
       attribute preserve : boolean;
@@ -135,11 +140,11 @@ begin
       p_ones : process(clk)
       begin
         if rising_edge(clk) then
-          ones_reg <= (others => not reset);
+          ones_reg <= (others => '1');
         end if;
       end process;
 
-      hit_vec <= (0 => comp_in, others => '0');
+      hit_vec <= (C_CHAIN - 1 downto 1 => '0') & comp_in;
       sum     <= ones_reg + hit_vec;
       g_tap : for i in 0 to C_N - 1 generate
         taps(i) <= not sum(i * GC_TDL_STRIDE);
@@ -178,7 +183,7 @@ begin
   -- ========================================================================
   -- Fine code: leading run of bubble-filtered taps showing the new level
   --   A: match vector          B: bubble filter + intra-group prefix AND
-  --   C: group prefix + count  D: partial sums      E: total
+  --   C: group prefix + count  D: masked group counts   E: pipelined adder tree
   -- ========================================================================
   p_fine : process(clk)
     variable v_tag  : T_TAG;
@@ -187,7 +192,6 @@ begin
     variable v_and  : std_logic;
     variable v_gp   : std_logic;
     variable v_cnt  : unsigned(3 downto 0);
-    variable v_sum  : unsigned(C_FW - 1 downto 0);
   begin
     if rising_edge(clk) then
       if reset = '1' then
@@ -197,9 +201,11 @@ begin
         tag_pipe(0) <= tag_in;
         tag_pipe(1) <= tag_pipe(0);
         ev_pipe(1)  <= lvl xor lvl_prev;
-        for i in 2 to 6 loop
+        for i in 2 to C_LAT loop
+          ev_pipe(i) <= ev_pipe(i - 1);
+        end loop;
+        for i in 2 to C_LAT + 1 loop
           tag_pipe(i) <= tag_pipe(i - 1);
-          ev_pipe(i)  <= ev_pipe(i - 1);
         end loop;
 
         -- A
@@ -228,42 +234,47 @@ begin
           gall_b(g) <= v_and;
         end loop;
 
-        -- C
+        -- C: the leading-run count within a group and whether all earlier groups matched
         v_gp := '1';
         for g in 0 to C_NGROUPS - 1 loop
           v_cnt := (others => '0');
           for b in 0 to C_GROUP - 1 loop
-            if (v_gp and pin_b(g * C_GROUP + b)) = '1' then
+            if pin_b(g * C_GROUP + b) = '1' then
               v_cnt := v_cnt + 1;
             end if;
           end loop;
-          grp_cnt(g) <= v_cnt;
+          grp_loc(g) <= v_cnt;
+          gpre_c(g)  <= v_gp;
           v_gp       := v_gp and gall_b(g);
         end loop;
 
         -- D
-        for p in 0 to C_NPART - 1 loop
-          v_sum := (others => '0');
-          for g in 0 to 3 loop
-            if p * 4 + g < C_NGROUPS then
-              v_sum := v_sum + resize(grp_cnt(p * 4 + g), C_FW);
-            end if;
-          end loop;
-          part_sum(p) <= v_sum;
+        for g in 0 to C_NGROUPS - 1 loop
+          if gpre_c(g) = '1' then
+            tree(0)(g) <= resize(grp_loc(g), C_FW);
+          else
+            tree(0)(g) <= (others => '0');
+          end if;
         end loop;
 
-        -- E
-        v_sum := (others => '0');
-        for p in 0 to C_NPART - 1 loop
-          v_sum := v_sum + part_sum(p);
+        -- E: one adder per level keeps the 400 MHz paths short
+        for lv in 0 to C_TREE_LV - 1 loop
+          for i in 0 to C_NP1 - 1 loop
+            if 2 * i + 1 < C_NP1 then
+              tree(lv + 1)(i) <= tree(lv)(2 * i) + tree(lv)(2 * i + 1);
+            elsif 2 * i < C_NP1 then
+              tree(lv + 1)(i) <= tree(lv)(2 * i);
+            else
+              tree(lv + 1)(i) <= (others => '0');
+            end if;
+          end loop;
         end loop;
-        fine_e <= v_sum;
       end if;
     end if;
   end process;
 
-  event   <= ev_pipe(5);
-  tag_out <= tag_pipe(6);
-  fine    <= fine_e;
+  event   <= ev_pipe(C_LAT);
+  tag_out <= tag_pipe(C_LAT + 1);
+  fine    <= tree(C_TREE_LV)(0);
 
 end architecture;

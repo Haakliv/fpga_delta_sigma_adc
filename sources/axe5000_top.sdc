@@ -7,6 +7,12 @@ set_time_format -unit ns -decimal_places 3
 # 25 MHz input clock
 create_clock -name CLK_25M -period 40.000 [get_ports {CLK_25M_C}]
 
+# JTAG clock for Signal Tap / debug fabric (asynchronous to the design clocks)
+if {[get_collection_size [get_ports -nowarn {altera_reserved_tck}]] > 0} {
+    create_clock -name altera_reserved_tck -period 40.000 [get_ports {altera_reserved_tck}]
+    set_clock_groups -asynchronous -group [get_clocks {altera_reserved_tck}]
+}
+
 # PLL output clocks auto-created by Agilex 5 IP (100/400/2 MHz)
 # Use: i_niosv|iopll|iopll_outclk0/1/2
 
@@ -50,10 +56,3 @@ set_output_delay -clock [get_clocks VCLK_ANALOG_400M] -min 0.0 -source_latency_i
 # The all-ones operand of the carry-chain delay line is static after reset;
 # only the comparator edge travelling through the chain is meaningful.
 set_false_path -from [get_registers {*i_adc|i_tdc|*ones_reg*}]
-
-# CIC integrators only update on the clock enable, which is asserted at most
-# once every 8 clk_fast cycles (one modulator period).
-set_multicycle_path -setup 2 -from [get_registers {*i_adc|i_cic_fast|int*}] -to [get_registers {*i_adc|i_cic_fast|int*}]
-set_multicycle_path -hold 1  -from [get_registers {*i_adc|i_cic_fast|int*}] -to [get_registers {*i_adc|i_cic_fast|int*}]
-set_multicycle_path -setup 2 -from [get_registers {*i_adc|i_cic_fast|int3*}] -to [get_registers {*i_adc|i_cic_fast|decimated*}]
-set_multicycle_path -hold 1  -from [get_registers {*i_adc|i_cic_fast|int3*}] -to [get_registers {*i_adc|i_cic_fast|decimated*}]

@@ -19,7 +19,7 @@ There are two available architecture variants:
 - **Effective Number of Bits (ENOB)**: 9.7 bits (RC ADC, measured)
 - **Sample Rate**: ~97.7 kSPS (50 MHz / 512 Decimation)
 - **Input Voltage Range**: 0.2V - 1.3V
-- **Tools Used**: Intel Quartus Prime Pro 25.3, Platform Designer
+- **Tools Used**: Altera Quartus Prime Pro 26.3, Platform Designer
 
 ## Project Structure
 
@@ -131,11 +131,12 @@ cancel, so no start-up calibration or boot sequence is needed.
 ```
 Comparator ─┬─> 2-FF sync ─> DAC reg (every 8th 400 MHz cycle) ─> DAC pin ─> RC ─> Comparator
             └─> tdc_quantizer (coarse edge + delay-line leading run) ─> state estimate ─> v[n]
-                v[n] ─> CIC (400 MHz, CE 50 MHz) ─> toggle CDC ─> FIR EQ ─> FIR LP ─> Output
+                v[n] ─> CIC (50 MHz) ─> toggle CDC ─> FIR EQ ─> FIR LP ─> Output
 ```
 
-**Clocking**: 400 MHz `clk_fast` (loop, TDC, correction, CIC; modulator period = 8 cycles),
-100 MHz `clk_sys` (FIR filters). CIC, EQ and LP run 4 bits wider than the output with a single final
+**Clocking**: 400 MHz `clk_fast` (loop, TDC, crossing capture; modulator period = 8 cycles),
+50 MHz `clk_dsm` from the same PLL (state estimate / correction and CIC, one modulator period per
+cycle), 100 MHz `clk_sys` (FIR filters). CIC, EQ and LP run 4 bits wider than the output with a single final
 rounding (three separate 16-bit roundings cost ~3 bits).
 
 **Fine code**: the level and event come from the first registered tap. The fine code is the
@@ -164,6 +165,15 @@ Runtime: `disable_tdc_contrib = '1'` (UART `X`) outputs the plain 1-bit stream f
 
 ### Hardware characterisation
 
+- **Signal Tap bring-up**: Program the `.sof` from the same build as [adc.stp](adc.stp). Apply a
+  signal that produces comparator transitions (a floating input parks the loop at a rail with no
+  crossings, so calibration cannot run), let calibration settle, then run the default immediate
+  capture in Signal Tap. It samples on the 50 MHz `clk_dsm`, i.e. once per modulator period: the two
+  status signals plus the last crossing of each period (`i_adc|d_flag`, `d_ph`, `d_fine`), enough
+  for a fine-code histogram. Read `tdc_taps_per_cycle` as unsigned decimal: it starts at 48, and a
+  settled reading of 60–125 is plausible for stride 4. Repeat the capture to check stability.
+  `tdc_tdl_saturated` should stay at `0`; a `1` means a transition reached the end of the delay line
+  and stays set until reset.
 - **Taps per cycle / DNL**: read `tdc_taps_per_cycle` in SignalTap while a signal is applied. For a
   code-density test, apply an input asynchronous to the 400 MHz clock and histogram the fine code.
   Bin width is proportional to the count, and the wide bins show the LAB boundaries. Published
@@ -172,7 +182,8 @@ Runtime: `disable_tdc_contrib = '1'` (UART `X`) outputs the plain 1-bit stream f
   taps with stride 4.
 - **Carry-chain mapping**: in the Quartus Technology Map Viewer / Chip Planner, `i_tdc` should show
   arithmetic-mode ALMs in one contiguous LAB column. The fitter resource section should list them as
-  arithmetic ALMs. If `tdc_tdl_saturated` is '1', or taps/cycle is implausible, the chain was broken.
+  arithmetic ALMs. A plausible taps/cycle reading is a sanity check, not proof of carry-chain
+  mapping. If the line saturates or the count is implausible, inspect the fitted chain and its length.
 - **Comparator noise**: on a spare LVDS pair, apply two RC-filtered DC levels and step one of them
   through the threshold in small steps (use a resistive divider). Count the fraction of '1's. An
   error-function fit of that S-curve gives the rms noise. In situ, apply a clean DC input (battery
@@ -183,7 +194,7 @@ The previous TDC implementation is kept in `sources/archive/`.
 
 ## Getting Started
 
-1.  **Build**: Open `axe5000_top.qpf` in Quartus Prime Pro 25.3 and compile.
+1.  **Build**: Open `axe5000_top.qpf` in Quartus Prime Pro 26.3 and compile.
 2.  **Program**: Load the `.sof` file to the AXE5000 board.
 3.  **Run**: Connect USB-UART and launch the monitor:
     ```bash

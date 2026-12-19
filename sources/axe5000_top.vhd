@@ -49,8 +49,14 @@ architecture rtl of axe5000_top is
 
   signal s_comparator_out : std_logic_vector(0 downto 0);
 
+  signal taps_per_cycle_raw : unsigned(8 downto 0);
+  signal tdl_saturated_raw  : std_logic;
   signal tdc_taps_per_cycle : unsigned(8 downto 0);
   signal tdc_tdl_saturated  : std_logic;
+  attribute preserve : boolean;
+  attribute noprune : boolean;
+  attribute preserve of tdc_taps_per_cycle, tdc_tdl_saturated : signal is true;
+  attribute noprune of tdc_taps_per_cycle, tdc_tdl_saturated : signal is true;
   signal w_dac_bit        : std_logic;
 
   -- Capture module signals
@@ -158,6 +164,7 @@ begin
     )
     port map(
       clk_fast            => clk_tdc,   -- 400 MHz loop / TDC clock (modulator = clk_tdc / 8)
+      clk_dsm             => clk_dsm,   -- 50 MHz correction / CIC clock (same PLL)
       clk_sys             => sysclk_pd,
       reset               => rst,
       analog_in           => s_comparator_out(0),
@@ -166,9 +173,18 @@ begin
       disable_tdc_contrib => disable_tdc_contrib, -- 'X' over UART: plain 1-bit output
       sample_data         => adc_sample_data,
       sample_valid        => adc_sample_valid,
-      tdc_taps_per_cycle  => tdc_taps_per_cycle, -- Status: probe with SignalTap
-      tdc_tdl_saturated   => tdc_tdl_saturated
+      tdc_taps_per_cycle  => taps_per_cycle_raw,
+      tdc_tdl_saturated   => tdl_saturated_raw
     );
+
+  -- Give Signal Tap stable register nodes (status is quasi-static, sampled at 50 MHz).
+  p_tdc_debug : process(clk_dsm)
+  begin
+    if rising_edge(clk_dsm) then
+      tdc_taps_per_cycle <= taps_per_cycle_raw;
+      tdc_tdl_saturated  <= tdl_saturated_raw;
+    end if;
+  end process;
 
   -- i_adc : entity work.rc_adc_top
   --   generic map(
