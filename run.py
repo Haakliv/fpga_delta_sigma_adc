@@ -49,6 +49,7 @@ for fname in [
     "tdc_quantizer.vhd",
     "tdc_adc_top.vhd",
     "rc_adc_top.vhd",
+    "poly_corrector.vhd",
 ]:
     source_files.append(lib.add_source_file(ROOT / "sources" / fname))
 
@@ -59,6 +60,7 @@ for tb in [
     "fir_equalizer_tb.vhd",
     "fir_lowpass_tb.vhd",
     "tdc_quantizer_tb.vhd",
+    "poly_corrector_tb.vhd",
     "adc_top_tb.vhd",
 ]:
     lib.add_source_file(ROOT / "testbench" / tb)

@@ -11,7 +11,7 @@ This project implements a Delta-Sigma ADC on the AXE5000 development board as pa
 There are two available architecture variants:
 
 - **RC-Based ADC** (`rc_adc_top`): A robust, simplified architecture using a 1-bit feedback DAC and an external RC network. Measured 9.7 ENOB on hardware.
-- **TDC-Based ADC** (`tdc_adc_top`): The same RC-LVDS loop plus a Time-to-Digital Converter that timestamps each comparator crossing and cancels the 1-bit quantisation error. This branch contains a rewrite that reaches 15.5 ENOB in simulation (RC: 12.0 under the same model) and is the **active design on this branch**. On hardware it beats the plain 1-bit loop by up to 1.3 ENOB and 10 dB SFDR; see [Hardware results](#hardware-results).
+- **TDC-Based ADC** (`tdc_adc_top`): The same RC-LVDS loop plus a Time-to-Digital Converter that timestamps each comparator crossing and cancels the 1-bit quantisation error. This branch contains a rewrite that reaches 15.5 ENOB in simulation (RC: 12.0 under the same model) and is the **active design on this branch**. On hardware it beats the plain 1-bit loop by ~1.3 ENOB at 1 kHz (7.82 vs 6.51, with the DAC linearity correction) and matches it at 15 kHz (9.05 vs 9.01); see [Hardware results](#hardware-results).
 
 ## Key Specifications
 
@@ -51,6 +51,10 @@ UART commands (115200 baud):
 | `C` / `D` | Start capture / dump the buffer (burst mode) |
 | `0` / `1` | Full dump (128k) / short dump (last 4k) |
 | `X` | Toggle the TDC correction (plain 1-bit output for A/B comparison) |
+| `+` / `-` | TDC RC leak constant +/-32 (~1 %; reset restores `GC_TDC_LEAK_Q16`) |
+| `P` | Toggle the polynomial DAC linearity correction |
+| `[` / `]` | Correction coefficient a2 -/+16 (Q16) |
+| `{` / `}` | Correction coefficient a3 -/+64 (Q16) |
 | `T` | Toggle level-trigger mode |
 
 The external [adc_evaluation_suite](https://github.com/Haakliv/adc_evaluation_suite) drives a
@@ -73,6 +77,15 @@ i_adc : entity work.rc_adc_top ...
 
 ### Disabling Burst Mode
 Set `C_CAPTURE_ENABLED := false` in `axe5000_top.vhd` to drop the capture buffer; the ADC then only streams.
+
+### DAC linearity correction
+`poly_corrector` applies `y = x + a2 x^2 + a3 x^3` inside `tdc_adc_top`, between the EQ and the final
+low-pass FIR. It must sit before the low-pass: after it, the DAC's harmonics above the pass band
+are already filtered out and the correction would add them back (-48 dBc H2 at 15 kHz). The 1-bit DAC's pull-up
+and pull-down resistances differ slightly, which in series with the feedback resistor bends the
+transfer curve (mostly a 2nd harmonic). The defaults `C_POLY_A2_Q16 = -754` (-0.0115) and
+`C_POLY_A3_Q16 = -1442` (-0.022) in `axe5000_top.vhd` were fitted on this board. Refit them by
+fitting a2, a3 so that a low-frequency sine capture becomes a pure sine.
 
 ### Matching the integrator capacitor
 `GC_TDC_LEAK_Q16` in `axe5000_top.vhd` must match the feedback RC (`lam = 20 ns / (R*C)`, times 2^16):
@@ -220,17 +233,34 @@ Runtime: `disable_tdc_contrib = '1'` (UART `X`) outputs the plain 1-bit stream f
 
 AXE5000 driven by a Siglent SDG6022X, 0.65 V offset, 131072-sample bursts at 97.656 kS/s.
 Front end: input through R1 = 1 kOhm with 1 nF to GND at the comparator `+` pin (160 kHz input
-low-pass), feedback 1 kOhm with C1 = 470 pF (`GC_TDC_LEAK_Q16 = 2789`).
-"Off" is the same build with the TDC correction disabled (UART `X`).
+low-pass), feedback 1 kOhm with C1 = 470 pF (`GC_TDC_LEAK_Q16 = 2789`). All settings are from the
+same build, switched over UART: TDC correction `X`, DAC linearity correction `P`.
 
-| Input | TDC on: ENOB / SFDR | TDC off: ENOB / SFDR |
-| ----- | ------------------- | -------------------- |
-| 15 kHz, 1.0 Vpp | 9.27 / 80.0 dB | 9.05 / 79.0 dB |
-| 1 kHz, 0.6 Vpp  | 8.10 / 60.2 dB | 6.76 / 50.3 dB |
+ENOB = (SINAD - 1.76) / 6.02 with SINAD including harmonics (adc_evaluation_suite with the
+harmonics fix, mean of 3 runs, pass band to 39 kHz):
 
-With C1 = 1 nF the plain loop is better (9.08 ENOB at 15 kHz) and the TDC gives little. With the
-smaller capacitor the 1-bit loop's quantisation error grows and the TDC removes it. The 1 kHz plain-loop
-result is dominated by 10-30 kHz idle-tone noise, which the correction removes.
+| Input | TDC + lin. corr. | TDC only | Lin. corr. only | Plain 1-bit loop |
+| ----- | ---------------- | -------- | --------------- | ---------------- |
+| 15 kHz, 1.0 Vpp | **9.05** | 9.03 | 8.85 | 9.01 |
+| 1 kHz, 0.6 Vpp  | **7.82** | 7.48 | 6.64 | 6.51 |
+
+| Input | THD: TDC + lin. corr. | TDC only | Lin. corr. only | Plain |
+| ----- | --------------------- | -------- | --------------- | ----- |
+| 15 kHz, 1.0 Vpp | -100 dBc | -100 dBc | -91 dBc | -90 dBc |
+| 1 kHz, 0.6 Vpp  | -55.6 dBc | -50.0 dBc | -50.8 dBc | -47.2 dBc |
+
+- The TDC gains ~1 ENOB at 1 kHz (it removes the plain loop's 10-30 kHz idle-tone noise and the
+  RC-leak distortion). At 15 kHz the 15 kHz runs scatter by +-0.1-0.2 ENOB, so the modes are
+  within the spread there.
+- The 2nd harmonic (-52 dBc at 1 kHz) is the DAC driver's pull-up/pull-down mismatch. Raising the
+  feedback resistor to 4.7 kOhm (100 pF) removed it (-85 dBc) but added noise and odd harmonics
+  (net -0.3 to -0.6 ENOB), so the board stays at 1 kOhm / 470 pF and `poly_corrector` removes it
+  digitally: +0.34 ENOB at 1 kHz with the TDC. The remaining 1 kHz THD is mostly H5 (-56 dBc),
+  which is not a static non-linearity.
+- With C1 = 1 nF the plain loop is about as good as with the TDC; with the smaller capacitor the
+  1-bit loop's quantisation error grows and the TDC removes it.
+- Earlier figures (and the old evaluation suite) excluded H2-H5 from SINAD, which reads 0.3-0.6
+  ENOB higher at 1 kHz.
 
 **What limits it**: a noise floor common to both modes, equivalent to ~12 mV rms at the
 comparator in the model. It is not generator wideband noise (adding the 1 nF input capacitor changed

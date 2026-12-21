@@ -56,6 +56,11 @@ entity tdc_adc_top is
     dac_out             : out std_logic; -- 1-bit DAC to RC integrator
     trigger_enable      : in  std_logic := '1'; -- '0' pauses sample generation
     disable_tdc_contrib : in  std_logic := '0'; -- '1' = plain 1-bit output (as rc_adc_top)
+    leak_q16            : in  unsigned(15 downto 0) := to_unsigned(GC_LEAK_Q16, 16); -- run-time RC leak (quasi-static)
+    -- Static DAC linearity correction y = x + a2 x^2 + a3 x^3 between EQ and LP (clk_sys, quasi-static)
+    lin_enable          : in  std_logic := '0';
+    lin_a2_q16          : in  signed(17 downto 0) := (others => '0');
+    lin_a3_q16          : in  signed(17 downto 0) := (others => '0');
     sample_data         : out std_logic_vector(GC_DATA_WIDTH - 1 downto 0);
     sample_valid        : out std_logic;
     -- Status (clk_fast): delay-line taps per clk_fast cycle in use, and '1' if a
@@ -147,6 +152,7 @@ architecture rtl of tdc_adc_top is
   signal yhat     : signed(C_W - 1 downto 0)      := (others => '0');
 
   signal disable_s0, disable_s1 : std_logic := '0';
+  signal leak_s0, leak_s1 : unsigned(15 downto 0) := to_unsigned(GC_LEAK_Q16, 16);
 
   -- CIC
   signal cic_input     : signed(C_CW - 1 downto 0) := (others => '0');
@@ -165,6 +171,8 @@ architecture rtl of tdc_adc_top is
 
   signal eq_data_out  : std_logic_vector(C_IW - 1 downto 0);
   signal eq_valid_out : std_logic;
+  signal lin_data_out : std_logic_vector(C_IW - 1 downto 0);
+  signal lin_valid_out : std_logic;
   signal lp_data_out  : std_logic_vector(C_IW - 1 downto 0);
   signal lp_valid_out : std_logic;
   signal out_reg      : signed(GC_DATA_WIDTH - 1 downto 0) := (others => '0');
@@ -401,6 +409,8 @@ begin
       else
         disable_s0 <= disable_tdc_contrib;
         disable_s1 <= disable_s0;
+        leak_s0    <= leak_q16;
+        leak_s1    <= leak_s0;
 
         -- D
         d_flag <= c_flag;
@@ -436,7 +446,7 @@ begin
         end if;
         v_slope := sat(resize(v_b, C_W + 1) - yhat, C_W);
         v_prod  := v_slope * signed('0' & r_rho);
-        v_leakp := sig * to_signed(GC_LEAK_Q16, 18);
+        v_leakp := sig * signed(resize(leak_s1, 18));
         v_leak  := sig - resize(shift_right(v_leakp, 16), C_W);
         if r_flag = '1' then
           v_next := sat(shift_right(v_prod, 3 + C_F), C_W);
@@ -531,6 +541,24 @@ begin
       valid_out => eq_valid_out
     );
 
+  -- Before the low-pass: the correction's own harmonics then cancel the DAC's harmonics
+  -- above the pass band too, and the LP removes what is left there.
+  i_lin : entity work.poly_corrector
+    generic map(
+      GC_DATA_WIDTH => C_IW
+    )
+    port map(
+      clk       => clk_sys,
+      rst       => reset,
+      enable    => lin_enable,
+      a2_q16    => lin_a2_q16,
+      a3_q16    => lin_a3_q16,
+      in_data   => eq_data_out,
+      in_valid  => eq_valid_out,
+      out_data  => lin_data_out,
+      out_valid => lin_valid_out
+    );
+
   i_lp : entity work.fir_lowpass
     generic map(
       GC_INPUT_WIDTH  => C_IW,
@@ -539,8 +567,8 @@ begin
     port map(
       clk       => clk_sys,
       reset     => reset,
-      data_in   => eq_data_out,
-      valid_in  => eq_valid_out,
+      data_in   => lin_data_out,
+      valid_in  => lin_valid_out,
       data_out  => lp_data_out,
       valid_out => lp_valid_out
     );

@@ -101,6 +101,13 @@ architecture rtl of axe5000_top is
 
   -- Runtime control
   signal disable_tdc_contrib : std_logic := '0';
+  signal tdc_leak_q16        : unsigned(15 downto 0) := to_unsigned(GC_TDC_LEAK_Q16, 16);
+  -- Static DAC linearity correction y = x + a2 x^2 + a3 x^3 (a in Q16), measured on this board
+  constant C_POLY_A2_Q16     : integer               := -754;  -- -0.0115
+  constant C_POLY_A3_Q16     : integer               := -1442; -- -0.022
+  signal poly_enable         : std_logic             := '1';
+  signal poly_a2_q16         : signed(17 downto 0)   := to_signed(C_POLY_A2_Q16, 18);
+  signal poly_a3_q16         : signed(17 downto 0)   := to_signed(C_POLY_A3_Q16, 18);
   signal level_trigger_mode  : std_logic := '0';
 
   -- Mode control: Burst vs Stream
@@ -186,6 +193,10 @@ begin
       dac_out             => w_dac_bit, -- 1k + 1nF RC integrator
       trigger_enable      => '1',
       disable_tdc_contrib => disable_tdc_contrib, -- 'X' over UART: plain 1-bit output
+      leak_q16            => tdc_leak_q16, -- '+'/'-' over UART: leak +/-32
+      lin_enable          => poly_enable, -- 'P' over UART
+      lin_a2_q16          => poly_a2_q16, -- '[' / ']'
+      lin_a3_q16          => poly_a3_q16, -- '{' / '}'
       sample_data         => adc_sample_data,
       sample_valid        => adc_sample_valid,
       tdc_taps_per_cycle  => taps_per_cycle_tdc,
@@ -267,6 +278,10 @@ begin
 
       if rst = '1' then
         disable_tdc_contrib <= '0';
+        tdc_leak_q16        <= to_unsigned(GC_TDC_LEAK_Q16, 16);
+        poly_enable         <= '1';
+        poly_a2_q16         <= to_signed(C_POLY_A2_Q16, 18);
+        poly_a3_q16         <= to_signed(C_POLY_A3_Q16, 18);
         level_trigger_mode  <= '0';
         burst_mode          <= '1';
         short_dump_mode     <= '0';
@@ -276,6 +291,20 @@ begin
           case uart_rx_data is
             when x"58" | x"78" =>
               disable_tdc_contrib <= not disable_tdc_contrib;
+            when x"2B" =>               -- '+': TDC leak +32 (~1 %)
+              tdc_leak_q16 <= tdc_leak_q16 + 32;
+            when x"2D" =>               -- '-': TDC leak -32
+              tdc_leak_q16 <= tdc_leak_q16 - 32;
+            when x"50" | x"70" =>       -- P/p: toggle polynomial linearity correction
+              poly_enable <= not poly_enable;
+            when x"5B" =>               -- '[': a2 -16 (Q16)
+              poly_a2_q16 <= poly_a2_q16 - 16;
+            when x"5D" =>               -- ']': a2 +16
+              poly_a2_q16 <= poly_a2_q16 + 16;
+            when x"7B" =>               -- '{': a3 -64
+              poly_a3_q16 <= poly_a3_q16 - 64;
+            when x"7D" =>               -- '}': a3 +64
+              poly_a3_q16 <= poly_a3_q16 + 64;
             when x"54" | x"74" =>
               level_trigger_mode <= not level_trigger_mode;
 
