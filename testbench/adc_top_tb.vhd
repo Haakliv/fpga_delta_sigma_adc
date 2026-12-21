@@ -41,7 +41,8 @@ entity adc_top_tb is
     GC_TDL_TAP_PS_DUT : natural := 0;   -- Tap delay assumed by the DUT (0 = exact, else miscalibrated)
     GC_TDL_AUTO_CAL   : boolean := true; -- DUT tracks taps per cycle itself
     GC_TDL_WIDE_EVERY : natural := 0;   -- Every Nth simulated tap is 4x slower (non-uniform bins)
-    GC_DISABLE_TDC    : boolean := false -- TDC DUT with correction disabled
+    GC_DISABLE_TDC    : boolean := false; -- TDC DUT with correction disabled
+    GC_TAU_NS         : natural := 1000 -- RC integrator time constant (1 kOhm * 1 nF = 1000 ns)
   );
 end entity;
 
@@ -53,7 +54,9 @@ architecture behavioral of adc_top_tb is
   constant C_DECIMATION : positive := 512;
 
   constant C_VDD   : real := 1.3;       -- DAC high level (1.3 V I/O bank)
-  constant C_TAU_S : real := 1.0e-6;    -- 1 kOhm * 1 nF
+  constant C_TAU_S : real := real(GC_TAU_NS) * 1.0e-9;
+  -- DUT leak factor lam * 2^16, lam = 20 ns modulator period / tau
+  constant C_LEAK_Q16 : natural := (65536 * 20 + GC_TAU_NS / 2) / GC_TAU_NS;
   constant C_DT    : time := 1 ns;      -- Analog model step
 
   function pick(a, b : natural) return natural is
@@ -118,7 +121,8 @@ begin
         GC_TDL_TAPS_PER_CYCLE => 2500 / C_TAP_PS_DUT,
         GC_TDL_AUTO_CAL       => GC_TDL_AUTO_CAL,
         GC_SIM_TAP_DELAY_PS   => GC_TDL_TAP_PS,
-        GC_SIM_WIDE_TAP_EVERY => GC_TDL_WIDE_EVERY
+        GC_SIM_WIDE_TAP_EVERY => GC_TDL_WIDE_EVERY,
+        GC_LEAK_Q16           => C_LEAK_Q16
       )
       port map(
         clk_fast            => clk_fast,

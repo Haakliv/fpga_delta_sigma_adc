@@ -15,15 +15,24 @@
 -- With a delay line, the comparator level and the event are taken from the
 -- registered first tap, so event and fine code always refer to the same
 -- sample (no skew between a separate synchroniser and the line).
--- The fine code is the length of the leading run of taps that show the new
--- level (after a majority-of-3 bubble filter), i.e. the age of the MOST RECENT
--- transition. Older taps are ignored, so comparator chatter cannot inflate
--- the code, and fine <= taps per clock cycle.
+-- Fine-code decoders:
+--   * ones counter (GC_TDL_ONES_COUNT = true, default): the number of taps that
+--     show the new level. Monotonic in the age of the transition whatever the
+--     physical order of the taps, so it is immune to bubbles and to the
+--     out-of-order taps of a real carry chain. On Agilex 5 both 10-bit halves
+--     of a 20-bit LAB receive their carry at the same instant (lookahead) and
+--     then ripple, while the next LAB starts before the previous one has
+--     finished, so the sampled taps are neither unique nor in order. A second
+--     transition within the line's span (comparator chatter) does corrupt it.
+--   * leading run: the length of the leading run of taps that show the new
+--     level (after a majority-of-3 bubble filter), i.e. the age of the MOST
+--     RECENT transition. Immune to chatter, but needs a monotonic line.
+-- Either way fine <= taps per clock cycle (for a line longer than a cycle).
 --
 -- Delay line: in hardware an inferred carry chain (wide adder) is used, and
--- every GC_TDL_STRIDE-th carry bit is sampled (Intel 20 nm carry chains are
--- ~8-9 ps/bit with an ultra-wide bin at every LAB boundary [Kuang & Wang,
--- arXiv:1805.12390]; striding keeps the register count low). RTL
+-- every GC_TDL_STRIDE-th carry bit is sampled. The first sampling register
+-- must take the adder sum bit directly (see g_hw) so it packs into the same
+-- ALM. RTL
 -- simulators model it with zero delay, so for simulation a transport-delay
 -- chain is selected with GC_SIM_TAP_DELAY_PS > 0. GC_TDL_LENGTH = 0 gives a
 -- coarse-only TDC (fine = 0).
@@ -40,6 +49,7 @@ entity tdc_quantizer is
     GC_TDL_LENGTH       : natural  := 64; -- Number of delay-line taps (0 = coarse only)
     GC_TAG_WIDTH        : positive := 4;
     GC_TDL_STRIDE       : positive := 1; -- Hardware: carry-chain bits per sampled tap
+    GC_TDL_ONES_COUNT   : boolean  := true; -- Fine code = taps showing the new level (else leading run)
     GC_SIM_TAP_DELAY_PS : natural  := 0; -- Simulation-only tap delay (0 = synthesisable carry chain)
     GC_SIM_WIDE_EVERY   : natural  := 0  -- Simulation-only: every Nth tap is 4x slower (0 = uniform)
   );
@@ -75,9 +85,14 @@ architecture rtl of tdc_quantizer is
   signal s0, s1, s2 : std_logic := '0';
 
   signal taps      : std_logic_vector(C_N downto 0) := (others => '0'); -- one spare bit for C_N = 0
-  signal taps_q    : std_logic_vector(C_N downto 0) := (others => '0');
+  signal taps_q    : std_logic_vector(C_N downto 0) := (others => '0'); -- first sample (sim / coarse)
+  signal taps_hw_q : std_logic_vector(C_N downto 0) := (others => '0'); -- first sample (carry chain)
+  signal taps_s1   : std_logic_vector(C_N downto 0); -- first sample, whichever line is used
   signal taps_q2   : std_logic_vector(C_N downto 0) := (others => '0');
   signal taps_q3_0 : std_logic := '0';
+  signal lvl_loop  : std_logic := '0'; -- Copy of taps_q2(0) for comp_sync: taps_q2(0) fans out to every match bit
+  attribute preserve : boolean;
+  attribute preserve of lvl_loop : signal is true;
   signal lvl       : std_logic;
   signal lvl_prev  : std_logic;
 
@@ -132,10 +147,9 @@ begin
       signal ones_reg : unsigned(C_CHAIN - 1 downto 0) := (others => '1');
       signal hit_vec  : unsigned(C_CHAIN - 1 downto 0);
       signal sum      : unsigned(C_CHAIN - 1 downto 0);
+      signal sum_q    : std_logic_vector(C_N - 1 downto 0) := (others => '0'); -- '0': a '1' power-up adds an inverter LUT
       attribute preserve : boolean;
       attribute preserve of ones_reg : signal is true;
-      attribute keep : boolean;
-      attribute keep of sum : signal is true;
     begin
       p_ones : process(clk)
       begin
@@ -146,8 +160,25 @@ begin
 
       hit_vec <= (C_CHAIN - 1 downto 1 => '0') & comp_in;
       sum     <= ones_reg + hit_vec;
+
+      -- Sample the raw sum bits so each tap register packs into the ALM of
+      -- its adder bit (direct sum -> register path). Any logic between the
+      -- carry chain and the first register (e.g. an inverter) forces the
+      -- register out of the ALM, and the routing skew to the scattered
+      -- registers (hundreds of ps per tap) swamps the carry delay. For the
+      -- same reason 'sum' must not carry a keep attribute: it becomes a
+      -- separate LUT buffer in another LAB.
+      p_tap_sample : process(clk)
+      begin
+        if rising_edge(clk) then
+          for i in 0 to C_N - 1 loop
+            sum_q(i) <= sum(i * GC_TDL_STRIDE);
+          end loop;
+        end if;
+      end process;
+
       g_tap : for i in 0 to C_N - 1 generate
-        taps(i) <= not sum(i * GC_TDL_STRIDE);
+        taps_hw_q(i) <= not sum_q(i);
       end generate;
     end generate;
 
@@ -163,10 +194,13 @@ begin
       s1        <= s0;
       s2        <= s1;
       taps_q    <= taps;
-      taps_q2   <= taps_q;
+      taps_q2   <= taps_s1;
+      lvl_loop  <= taps_s1(0);
       taps_q3_0 <= taps_q2(0);
     end if;
   end process;
+
+  taps_s1 <= taps_hw_q when C_N > 0 and GC_SIM_TAP_DELAY_PS = 0 else taps_q;
 
   -- After edge k+1: lvl = comp(t_k), lvl_prev = comp(t_k-1), taps_q2 = taps(t_k)
   g_lvl_tdl : if C_N > 0 generate
@@ -178,12 +212,15 @@ begin
     lvl_prev <= s2;
   end generate;
 
-  comp_sync <= lvl;
+  comp_sync <= lvl_loop when C_N > 0 else lvl;
 
   -- ========================================================================
-  -- Fine code: leading run of bubble-filtered taps showing the new level
+  -- Fine code: taps showing the new level (ones counter), or the leading run
+  -- of bubble-filtered taps showing it
   --   A: match vector          B: bubble filter + intra-group prefix AND
   --   C: group prefix + count  D: masked group counts   E: pipelined adder tree
+  -- With the ones counter B passes the match bits through and every group
+  -- counts, so the same pipeline (and latency) serves both decoders.
   -- ========================================================================
   p_fine : process(clk)
     variable v_tag  : T_TAG;
@@ -228,10 +265,20 @@ begin
             else
               v_f := '0';
             end if;
-            v_and                   := v_and and v_f;
-            pin_b(g * C_GROUP + b)  <= v_and;
+            v_and := v_and and v_f;
+            if not GC_TDL_ONES_COUNT then
+              pin_b(g * C_GROUP + b) <= v_and;
+            elsif g * C_GROUP + b < C_N then
+              pin_b(g * C_GROUP + b) <= v_m(g * C_GROUP + b);
+            else
+              pin_b(g * C_GROUP + b) <= '0';
+            end if;
           end loop;
-          gall_b(g) <= v_and;
+          if GC_TDL_ONES_COUNT then
+            gall_b(g) <= '1';
+          else
+            gall_b(g) <= v_and;
+          end if;
         end loop;
 
         -- C: the leading-run count within a group and whether all earlier groups matched

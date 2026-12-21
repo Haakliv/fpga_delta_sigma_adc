@@ -129,3 +129,4 @@ set_global_assignment -name SIGNALTAP_FILE adc.stp
 set_global_assignment -name IP_FILE ip/adc_system/gpio_comp.ip
 set_global_assignment -name IP_FILE ip/adc_system/reset_release.ip
 set_global_assignment -name IP_FILE ip/adc_system/iopll_tdc.ip
+set_instance_assignment -name OUTPUT_TERMINATION "SERIES 34 OHM WITHOUT CALIBRATION" -to FEEDBACK_OUT -entity axe5000_top

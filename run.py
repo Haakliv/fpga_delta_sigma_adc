@@ -96,6 +96,11 @@ def make_post_check(name, min_enob):
     return post_check
 
 
+# Both TDC fine-code decoders (ones counter is the default in hardware)
+q_tb = lib.test_bench("tdc_quantizer_tb")
+for ones in (True, False):
+    q_tb.add_config(name="ones_count" if ones else "leading_run", generics=dict(GC_ONES_COUNT=ones))
+
 adc_tb = lib.test_bench("adc_top_tb")
 test = adc_tb.test("adc_test")
 
@@ -121,6 +126,11 @@ sine_cfgs = [
     # Peak at 1.28 V, 20 mV below the DAC rail (1.3 V)
     ("rc_sine_near_rail", dict(GC_ADC_TYPE="rc", GC_VIN_DC=0.75, GC_VIN_AMP=0.53), 10.5),
     ("tdc_sine_near_rail", dict(GC_ADC_TYPE="tdc", GC_VIN_DC=0.75, GC_VIN_AMP=0.53), 13.0),
+    # Integrator 1 kOhm / 220 pF (tau 0.22 us): coarser 1-bit steps, so the RC loop loses and the TDC gains
+    ("rc_sine_tau220", dict(GC_ADC_TYPE="rc", GC_TAU_NS=220), 10.5),
+    ("tdc_sine_tau220", dict(GC_ADC_TYPE="tdc", GC_TAU_NS=220), 14.5),
+    ("rc_sine_noise_tau220", dict(GC_ADC_TYPE="rc", GC_TAU_NS=220, GC_COMP_NOISE_UV=500.0, GC_COMP_DELAY_PS=1000), 9.5),
+    ("tdc_sine_noise_tau220", dict(GC_ADC_TYPE="tdc", GC_TAU_NS=220, GC_COMP_NOISE_UV=500.0, GC_COMP_DELAY_PS=1000), 11.5),
 ]
 for name, gens, min_enob in sine_cfgs:
     g = dict(SINE)

@@ -11,7 +11,7 @@ This project implements a Delta-Sigma ADC on the AXE5000 development board as pa
 There are two available architecture variants:
 
 - **RC-Based ADC** (`rc_adc_top`): A robust, simplified architecture using a 1-bit feedback DAC and an external RC network. Measured 9.7 ENOB on hardware.
-- **TDC-Based ADC** (`tdc_adc_top`): The same RC-LVDS loop plus a Time-to-Digital Converter that timestamps each comparator crossing and cancels the 1-bit quantisation error. This branch contains a rewrite that reaches 15.5 ENOB in simulation (RC: 12.0 under the same model) and is the **active design on this branch**. It has not yet been measured on hardware; see [TDC-Based ADC](#tdc-based-adc-tdc_adc_top).
+- **TDC-Based ADC** (`tdc_adc_top`): The same RC-LVDS loop plus a Time-to-Digital Converter that timestamps each comparator crossing and cancels the 1-bit quantisation error. This branch contains a rewrite that reaches 15.5 ENOB in simulation (RC: 12.0 under the same model) and is the **active design on this branch**. On hardware it beats the plain 1-bit loop by up to 1.3 ENOB and 10 dB SFDR; see [Hardware results](#hardware-results).
 
 ## Key Specifications
 
@@ -33,20 +33,33 @@ There are two available architecture variants:
 
 The design supports two modes of operation, configurable in the top-level VHDL:
 
-1.  **Stream Mode (Default)**:
+1.  **Stream Mode** (UART `S`):
     -   Continuously outputs conversion results over UART.
     -   Simple ASCII Hex format (e.g., `ABCD\n`).
     -   Visualized in real-time using `scripts/adc_monitor.py`.
 
-2.  **Burst Mode (Optional)**:
+2.  **Burst Mode (default after reset)**:
     -   Captures a high-speed buffer of samples (up to 128k) in internal block RAM.
     -   Allows for precise analysis of contiguous samples without UART bandwidth limitations.
-    -   Triggered via UART commands (`C` to capture, `D` to dump).
-    -   *Requires uncommenting the capture logic in `axe5000_top.vhd`.*
+    -   Built when `C_CAPTURE_ENABLED` is `true` in `axe5000_top.vhd` (the default).
+
+UART commands (115200 baud):
+
+| Key | Action |
+| --- | ------ |
+| `B` / `S` | Burst mode / stream mode |
+| `C` / `D` | Start capture / dump the buffer (burst mode) |
+| `0` / `1` | Full dump (128k) / short dump (last 4k) |
+| `X` | Toggle the TDC correction (plain 1-bit output for A/B comparison) |
+| `T` | Toggle level-trigger mode |
+
+The external [adc_evaluation_suite](https://github.com/Haakliv/adc_evaluation_suite) drives a
+Siglent SDG6022X and captures bursts for SFDR/SINAD/ENOB, e.g.
+`python cli.py sfdr --adc-type fpga --uart-port COM10 --freq 15000 --amplitude 1.0 --offset 0.65`.
 
 ## Configuration & Instantiation
 
-The design uses `axe5000_top.vhd` as the top-level entry point. The default configuration on this branch uses the **TDC ADC** in **Stream Mode**.
+The design uses `axe5000_top.vhd` as the top-level entry point. The default configuration on this branch uses the **TDC ADC** with burst capture enabled (burst mode after reset).
 
 To enable advanced features, edit `sources/axe5000_top.vhd`:
 
@@ -58,8 +71,12 @@ Comment out the `tdc_adc_top` instance and uncomment the `rc_adc_top` instance b
 i_adc : entity work.rc_adc_top ...
 ```
 
-### Enabling Burst Mode
-Uncomment the `adc_capture` instantiation and the associated logic signals (`capture_start`, `dump_data`, etc.). Ensure `GC_CAPTURE_ENABLED` is set appropriately or the generate block is active.
+### Disabling Burst Mode
+Set `C_CAPTURE_ENABLED := false` in `axe5000_top.vhd` to drop the capture buffer; the ADC then only streams.
+
+### Matching the integrator capacitor
+`GC_TDC_LEAK_Q16` in `axe5000_top.vhd` must match the feedback RC (`lam = 20 ns / (R*C)`, times 2^16):
+1311 for 1 kOhm / 1 nF, 2789 for 1 kOhm / 470 pF (current board), 5958 for 1 kOhm / 220 pF.
 
 ## Scripts
 
@@ -130,7 +147,7 @@ cancel, so no start-up calibration or boot sequence is needed.
 ### Architecture
 ```
 Comparator ─┬─> 2-FF sync ─> DAC reg (every 8th 400 MHz cycle) ─> DAC pin ─> RC ─> Comparator
-            └─> tdc_quantizer (coarse edge + delay-line leading run) ─> state estimate ─> v[n]
+            └─> tdc_quantizer (coarse edge + delay-line ones count) ─> state estimate ─> v[n]
                 v[n] ─> CIC (50 MHz) ─> toggle CDC ─> FIR EQ ─> FIR LP ─> Output
 ```
 
@@ -139,23 +156,32 @@ Comparator ─┬─> 2-FF sync ─> DAC reg (every 8th 400 MHz cycle) ─> DAC 
 cycle), 100 MHz `clk_sys` (FIR filters). CIC, EQ and LP run 4 bits wider than the output with a single final
 rounding (three separate 16-bit roundings cost ~3 bits).
 
-**Fine code**: the level and event come from the first registered tap. The fine code is the
-leading run of taps that already show the new level, after a majority-of-3 bubble filter. This is the
-bubble-filter idea from the original design, and it is robust to chatter and wide LAB-boundary bins.
+**Fine code**: the level and event come from the first registered tap. With `GC_TDL_ONES_COUNT`
+(default) the fine code is the number of taps that already show the new level (a ones counter /
+popcount). On Agilex 5 the carry lookahead makes taps arrive out of order within a LAB, so a leading
+run (the alternative, majority-of-3 bubble filter) stops at the first out-of-order tap.
 
-**Automatic taps-per-cycle**: with `GC_TDL_AUTO_CAL` the peak fine code, i.e. the number of taps in
-one 2.5 ns cycle, is tracked continuously. It starts at `GC_TDL_TAPS_PER_CYCLE` (a lower bound) and
-climbs only on events landing just above it. A sequential divider then updates the fine gain. No
-boot calibration is needed.
+**Carry-chain mapping rules** (learned on hardware): each carry `sumout` must go straight into a
+register in the same ALM. Any logic in between (an inverter, a `keep` attribute, a register with
+power-up '1') stops the register from packing into the adder's ALM, and the routing skew then scrambles the taps.
+Synthesis folds carry bits that are not sampled, so `GC_TDL_STRIDE` > 1 has no effect: every tap is one
+ALM (~8 ps), i.e. ~280-300 taps per 2.5 ns cycle. `GC_TDL_LENGTH = 384` covers one cycle with margin.
+
+**Automatic taps-per-cycle**: with `GC_TDL_AUTO_CAL` a quantile tracker estimates the number of taps
+in one 2.5 ns cycle: +1 when a fine code lands above the estimate, -2^-5 otherwise, so it settles
+near the top ~3% of the code distribution (ignoring the rare chatter tail). It starts at
+`GC_TDL_TAPS_PER_CYCLE` (a lower bound). A sequential divider then updates the fine gain. No boot
+calibration is needed.
 
 **Generics**:
 - `GC_DECIMATION`: CIC decimation ratio (512 -> 97.656 kS/s)
 - `GC_TDL_LENGTH`: sampled delay-line taps (0 = coarse-only TDC, 2.5 ns, calibration free)
-- `GC_TDL_STRIDE`: sample every Nth carry bit in hardware (4 -> ~30-40 ps per sampled tap)
+- `GC_TDL_STRIDE`: sample every Nth carry bit in hardware (no effect on Agilex 5, see above)
+- `GC_TDL_ONES_COUNT`: fine code from a ones counter (default true) or the leading run
 - `GC_TDL_TAPS_PER_CYCLE`: sampled taps per 2.5 ns; a lower bound when `GC_TDL_AUTO_CAL` is set
 - `GC_TDL_AUTO_CAL`: track taps/cycle at run time (default true)
 - `GC_YHAT_SHIFT`: input-estimate IIR shift (4; more robust close to the DAC rails than 3)
-- `GC_LEAK_Q16`: RC leak factor `lam * 2^16` (1311 for 1 kOhm / 1 nF)
+- `GC_LEAK_Q16`: RC leak factor `lam * 2^16` (1311 for 1 kOhm / 1 nF, 2789 for 470 pF)
 - `GC_SIM_TAP_DELAY_PS`, `GC_SIM_WIDE_TAP_EVERY`: simulation-only delay line (keep 0 for synthesis)
 
 **Status outputs** (for SignalTap): `tdc_taps_per_cycle` (measured sampled taps per 2.5 ns) and
@@ -170,16 +196,16 @@ Runtime: `disable_tdc_contrib = '1'` (UART `X`) outputs the plain 1-bit stream f
   crossings, so calibration cannot run), let calibration settle, then run the default immediate
   capture in Signal Tap. It samples on the 50 MHz `clk_dsm`, i.e. once per modulator period: the two
   status signals plus the last crossing of each period (`i_adc|d_flag`, `d_ph`, `d_fine`), enough
-  for a fine-code histogram. Read `tdc_taps_per_cycle` as unsigned decimal: it starts at 48, and a
-  settled reading of 60–125 is plausible for stride 4. Repeat the capture to check stability.
+  for a fine-code histogram. Read `tdc_taps_per_cycle` as unsigned decimal: it starts at
+  `GC_TDC_TAPS_PER_CYCLE` (64), and settles at ~280-300 on the AXE5000. Repeat the capture to check stability.
   `tdc_tdl_saturated` should stay at `0`; a `1` means a transition reached the end of the delay line
   and stays set until reset.
 - **Taps per cycle / DNL**: read `tdc_taps_per_cycle` in SignalTap while a signal is applied. For a
   code-density test, apply an input asynchronous to the 400 MHz clock and histogram the fine code.
   Bin width is proportional to the count, and the wide bins show the LAB boundaries. Published
   numbers: Arria 10 carry chains are ~8-9 ps per bit with ~20 bits per LAB (Kuang & Wang,
-  arXiv:1805.12390). Expect roughly 250-500 carry bits per 2.5 ns on Agilex 5, i.e. ~60-125 sampled
-  taps with stride 4.
+  arXiv:1805.12390). Measured on the AXE5000: ~280-300 taps per 2.5 ns (~8 ps per ALM). Static
+  timing gives the same per-tap delays (`get_path -from ANALOG_IN -to *i_tdc*sum_q[i]` in `quartus_sta`).
 - **Carry-chain mapping**: in the Quartus Technology Map Viewer / Chip Planner, `i_tdc` should show
   arithmetic-mode ALMs in one contiguous LAB column. The fitter resource section should list them as
   arithmetic ALMs. A plausible taps/cycle reading is a sanity check, not proof of carry-chain
@@ -189,6 +215,29 @@ Runtime: `disable_tdc_contrib = '1'` (UART `X`) outputs the plain 1-bit stream f
   error-function fit of that S-curve gives the rms noise. In situ, apply a clean DC input (battery
   plus RC filter), measure the output rms with the TDC correction on and off (`X`), and compare with
   the model noise sweep.
+
+### Hardware results
+
+AXE5000 driven by a Siglent SDG6022X, 0.65 V offset, 131072-sample bursts at 97.656 kS/s.
+Front end: input through R1 = 1 kOhm with 1 nF to GND at the comparator `+` pin (160 kHz input
+low-pass), feedback 1 kOhm with C1 = 470 pF (`GC_TDC_LEAK_Q16 = 2789`).
+"Off" is the same build with the TDC correction disabled (UART `X`).
+
+| Input | TDC on: ENOB / SFDR | TDC off: ENOB / SFDR |
+| ----- | ------------------- | -------------------- |
+| 15 kHz, 1.0 Vpp | 9.27 / 80.0 dB | 9.05 / 79.0 dB |
+| 1 kHz, 0.6 Vpp  | 8.10 / 60.2 dB | 6.76 / 50.3 dB |
+
+With C1 = 1 nF the plain loop is better (9.08 ENOB at 15 kHz) and the TDC gives little. With the
+smaller capacitor the 1-bit loop's quantisation error grows and the TDC removes it. The 1 kHz plain-loop
+result is dominated by 10-30 kHz idle-tone noise, which the correction removes.
+
+**What limits it**: a noise floor common to both modes, equivalent to ~12 mV rms at the
+comparator in the model. It is not generator wideband noise (adding the 1 nF input capacitor changed
+little) and not the DAC driver impedance (34 Ohm vs 40 Ohm series termination: no change). The DC
+noise grows with input level, which points to noise on the bank 2A VCCIO that serves as the 1-bit
+DAC reference. No I/O setting fixes that. A cleaner bank supply, or an external switch/buffer with
+its own reference driving the feedback resistor, is the next step.
 
 The previous TDC implementation is kept in `sources/archive/`.
 

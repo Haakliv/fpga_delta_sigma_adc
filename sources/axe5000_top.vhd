@@ -2,17 +2,30 @@ library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
 
+use work.dsp_utils_pkg.all;
+
 entity axe5000_top is
   generic(
     GC_ADC_DECIMATION     : positive := 512;
     GC_UART_BINARY        : boolean  := false;
-    -- TDC delay line: GC_TDC_TDL_LENGTH sampled taps, each GC_TDC_TDL_STRIDE
-    -- carry-chain bits apart (0 taps = coarse-only, 2.5 ns, calibration free).
-    -- Taps per 400 MHz cycle are tracked automatically from this lower bound;
-    -- read tdc_taps_per_cycle / tdc_tdl_saturated (SignalTap) on first bring-up.
-    GC_TDC_TDL_LENGTH     : natural  := 192;
-    GC_TDC_TDL_STRIDE     : positive := 4;
-    GC_TDC_TAPS_PER_CYCLE : positive := 48
+    -- TDC delay line: GC_TDC_TDL_LENGTH sampled taps (0 = coarse-only, 2.5 ns,
+    -- calibration free). Taps per 400 MHz cycle are tracked automatically from
+    -- GC_TDC_TAPS_PER_CYCLE (lower bound); read tdc_taps_per_cycle /
+    -- tdc_tdl_saturated (SignalTap) on bring-up.
+    -- Agilex 5 carry chain: taps are out of order within a LAB (lookahead), so
+    -- the fine code is a ones counter. Synthesis folds unsampled carry bits into
+    -- the LUT of the next sampled ALM (the adder is an incrementer), so each tap
+    -- costs one ALM whatever the stride >= 2: only more taps lengthen the line.
+    -- Measured on the board (SignalTap fine-code histogram, 192 taps = 63% of a
+    -- cycle): ~8 ps per tap, ~300 taps per 2.5 ns cycle. 384 taps (~1.26 cycles,
+    -- 384 ALMs = ~38 LABs) stays within one LAB column; longer chains get split
+    -- through general routing.
+    GC_TDC_TDL_LENGTH     : natural  := 384;
+    GC_TDC_TDL_STRIDE     : positive := 2;
+    GC_TDC_TAPS_PER_CYCLE : positive := 64;
+    -- RC integrator leak lam * 2^16, lam = 20 ns / (R * C): 1311 for 1 kOhm / 1 nF,
+    -- 2789 for 1 kOhm / 470 pF (fitted), 5958 for 1 kOhm / 220 pF. Must match the board.
+    GC_TDC_LEAK_Q16       : natural  := 2789
   );
   port(
     CLK_25M_C    : in  std_logic;
@@ -30,7 +43,7 @@ end entity;
 architecture rtl of axe5000_top is
 
   constant C_ADC_DATA_WIDTH  : positive := 16;
-  constant C_CAPTURE_ENABLED : boolean  := false;
+  constant C_CAPTURE_ENABLED : boolean  := true;
   constant C_CAPTURE_DEPTH   : positive := 131072;
   constant C_CAPTURE_ADDR_W  : positive := 17;
 
@@ -49,6 +62,7 @@ architecture rtl of axe5000_top is
 
   signal s_comparator_out : std_logic_vector(0 downto 0);
 
+  signal taps_per_cycle_tdc : unsigned(clog2(GC_TDC_TDL_LENGTH + 1) downto 0);
   signal taps_per_cycle_raw : unsigned(8 downto 0);
   signal tdl_saturated_raw  : std_logic;
   signal tdc_taps_per_cycle : unsigned(8 downto 0);
@@ -60,15 +74,15 @@ architecture rtl of axe5000_top is
   signal w_dac_bit        : std_logic;
 
   -- Capture module signals
-  -- signal capture_start   : std_logic := '0';
-  -- signal capture_dump    : std_logic := '0';
-  -- signal capture_active  : std_logic;
-  -- signal capture_done    : std_logic;
-  -- signal dump_active     : std_logic;
-  -- signal dump_data       : std_logic_vector(C_ADC_DATA_WIDTH - 1 downto 0);
-  -- signal dump_valid      : std_logic;
-  -- signal dump_ready      : std_logic;
-  -- signal short_dump_mode : std_logic := '0';
+  signal capture_start   : std_logic := '0';
+  signal capture_dump    : std_logic := '0';
+  signal capture_active  : std_logic;
+  signal capture_done    : std_logic;
+  signal dump_active     : std_logic;
+  signal dump_data       : std_logic_vector(C_ADC_DATA_WIDTH - 1 downto 0);
+  signal dump_valid      : std_logic;
+  signal dump_ready      : std_logic;
+  signal short_dump_mode : std_logic := '0';
 
   -- UART mux signals (live vs dump mode)
   signal streamer_data  : std_logic_vector(C_ADC_DATA_WIDTH - 1 downto 0);
@@ -76,9 +90,9 @@ architecture rtl of axe5000_top is
   signal streamer_ready : std_logic;
 
   -- Burst done extra newline signals
-  -- signal dump_done      : std_logic;
-  -- signal send_extra_lf  : std_logic            := '0';
-  -- signal extra_lf_state : unsigned(1 downto 0) := "00"; -- 0=idle, 1=send LF, 2=wait
+  signal dump_done      : std_logic;
+  signal send_extra_lf  : std_logic            := '0';
+  signal extra_lf_state : unsigned(1 downto 0) := "00"; -- 0=idle, 1=send LF, 2=wait
 
   -- UART output mux (streamer vs extra LF)
   signal streamer_tx_data  : std_logic_vector(7 downto 0);
@@ -90,9 +104,9 @@ architecture rtl of axe5000_top is
   signal level_trigger_mode  : std_logic := '0';
 
   -- Mode control: Burst vs Stream
-  -- signal burst_mode      : std_logic := '1'; -- 1=burst mode (default), 0=stream mode
-  -- signal burst_mode_prev : std_logic := '1'; -- For edge detection
-  -- signal mode_changed    : std_logic := '0'; -- Pulse when mode changes
+  signal burst_mode      : std_logic := '1'; -- 1=burst mode (default), 0=stream mode
+  signal burst_mode_prev : std_logic := '1'; -- For edge detection
+  signal mode_changed    : std_logic := '0'; -- Pulse when mode changes
 
   -- UART RX command decoder
   signal uart_rx_data  : std_logic_vector(7 downto 0);
@@ -160,7 +174,8 @@ begin
       GC_DATA_WIDTH         => C_ADC_DATA_WIDTH,
       GC_TDL_LENGTH         => GC_TDC_TDL_LENGTH,
       GC_TDL_STRIDE         => GC_TDC_TDL_STRIDE,
-      GC_TDL_TAPS_PER_CYCLE => GC_TDC_TAPS_PER_CYCLE
+      GC_TDL_TAPS_PER_CYCLE => GC_TDC_TAPS_PER_CYCLE,
+      GC_LEAK_Q16           => GC_TDC_LEAK_Q16
     )
     port map(
       clk_fast            => clk_tdc,   -- 400 MHz loop / TDC clock (modulator = clk_tdc / 8)
@@ -173,9 +188,11 @@ begin
       disable_tdc_contrib => disable_tdc_contrib, -- 'X' over UART: plain 1-bit output
       sample_data         => adc_sample_data,
       sample_valid        => adc_sample_valid,
-      tdc_taps_per_cycle  => taps_per_cycle_raw,
+      tdc_taps_per_cycle  => taps_per_cycle_tdc,
       tdc_tdl_saturated   => tdl_saturated_raw
     );
+
+  taps_per_cycle_raw <= resize(taps_per_cycle_tdc, taps_per_cycle_raw'length);
 
   -- Give Signal Tap stable register nodes (status is quasi-static, sampled at 50 MHz).
   p_tdc_debug : process(clk_dsm)
@@ -244,15 +261,15 @@ begin
   begin
     if rising_edge(sysclk_pd) then
       -- Default values for pulsed signals
-      -- capture_start <= '0';
-      -- capture_dump  <= '0';
-      -- mode_changed  <= '0';
+      capture_start <= '0';
+      capture_dump  <= '0';
+      mode_changed  <= '0';
 
       if rst = '1' then
         disable_tdc_contrib <= '0';
         level_trigger_mode  <= '0';
-      -- burst_mode          <= '1';
-      -- short_dump_mode     <= '0';
+        burst_mode          <= '1';
+        short_dump_mode     <= '0';
       else
 
         if uart_rx_valid = '1' then
@@ -263,26 +280,26 @@ begin
               level_trigger_mode <= not level_trigger_mode;
 
             -- New commands
-            -- when x"42" | x"62" =>       -- B/b
-            --   burst_mode   <= '1';      -- Explicit Burst Mode
-            --   mode_changed <= '1';
-            -- when x"53" | x"73" =>       -- S/s
-            --   burst_mode   <= '0';      -- Explicit Stream Mode
-            --   mode_changed <= '1';
+            when x"42" | x"62" =>       -- B/b
+              burst_mode   <= '1';      -- Explicit Burst Mode
+              mode_changed <= '1';
+            when x"53" | x"73" =>       -- S/s
+              burst_mode   <= '0';      -- Explicit Stream Mode
+              mode_changed <= '1';
 
-            -- when x"30" =>               -- '0'
-            --   short_dump_mode <= '0';   -- Full dump (128k)
-            -- when x"31" =>               -- '1'
-            --   short_dump_mode <= '1';   -- Fast dump (4k)
+            when x"30" =>               -- '0'
+              short_dump_mode <= '0';   -- Full dump (128k)
+            when x"31" =>               -- '1'
+              short_dump_mode <= '1';   -- Fast dump (4k)
 
-            -- when x"43" | x"63" =>       -- C/c
-            --   if burst_mode = '1' then
-            --     capture_start <= '1';
-            --   end if;
-            -- when x"44" | x"64" =>       -- D/d
-            --   if burst_mode = '1' then
-            --     capture_dump <= '1';
-            --   end if;
+            when x"43" | x"63" =>       -- C/c
+              if burst_mode = '1' then
+                capture_start <= '1';
+              end if;
+            when x"44" | x"64" =>       -- D/d
+              if burst_mode = '1' then
+                capture_dump <= '1';
+              end if;
 
             when others =>
               null;
@@ -292,77 +309,81 @@ begin
     end if;
   end process;
 
-  -- g_capture : if GC_CAPTURE_ENABLED generate
-  --   i_capture : entity work.adc_capture
-  --     generic map(
-  --       GC_DATA_WIDTH => C_ADC_DATA_WIDTH,
-  --       GC_DEPTH      => GC_CAPTURE_DEPTH,
-  --       GC_ADDR_WIDTH => C_CAPTURE_ADDR_W
-  --     )
-  --     port map(
-  --       clk           => sysclk_pd,
-  --       rst           => rst,
-  --       sample_data   => adc_sample_data,
-  --       sample_valid  => adc_sample_valid,
-  --       start_capture => capture_start,
-  --       start_dump    => capture_dump,
-  --       capture_reset => mode_changed,  -- Clear stale state on mode switch
-  --       short_dump    => short_dump_mode, -- '1' = dump last 4K only
-  --       capturing     => capture_active,
-  --       capture_done  => capture_done,
-  --       dumping       => dump_active,
-  --       dump_done     => dump_done,     -- Used to send extra newline when dump completes
-  --       sample_count  => open,
-  --       dump_data     => dump_data,
-  --       dump_valid    => dump_valid,
-  --       dump_ready    => dump_ready
-  --     );
+  g_capture : if C_CAPTURE_ENABLED generate
+    i_capture : entity work.adc_capture
+      generic map(
+        GC_DATA_WIDTH => C_ADC_DATA_WIDTH,
+        GC_DEPTH      => C_CAPTURE_DEPTH,
+        GC_ADDR_WIDTH => C_CAPTURE_ADDR_W
+      )
+      port map(
+        clk           => sysclk_pd,
+        rst           => rst,
+        sample_data   => adc_sample_data,
+        sample_valid  => adc_sample_valid,
+        start_capture => capture_start,
+        start_dump    => capture_dump,
+        capture_reset => mode_changed,  -- Clear stale state on mode switch
+        short_dump    => short_dump_mode, -- '1' = dump last 4K only
+        capturing     => capture_active,
+        capture_done  => capture_done,
+        dumping       => dump_active,
+        dump_done     => dump_done,     -- Used to send extra newline when dump completes
+        sample_count  => open,
+        dump_data     => dump_data,
+        dump_valid    => dump_valid,
+        dump_ready    => dump_ready
+      );
 
-  --   -- Mux: During dump, send captured data
-  --   -- In burst mode: nothing sent until dump command
-  --   -- In stream mode: send live samples continuously
-  --   streamer_data  <= dump_data when dump_active = '1' else adc_sample_data;
-  --   streamer_valid <= dump_valid when dump_active = '1' else
-  --                     adc_sample_valid when burst_mode = '0' else
-  --                     '0';              -- Burst mode: suppress output until dump
-  --   dump_ready     <= streamer_ready when dump_active = '1' else '0';
-  -- end generate;
+    -- Mux: During dump, send captured data
+    -- In burst mode: nothing sent until dump command
+    -- In stream mode: send live samples continuously
+    streamer_data  <= dump_data when dump_active = '1' else adc_sample_data;
+    streamer_valid <= dump_valid when dump_active = '1' else
+                      adc_sample_valid when burst_mode = '0' else
+                      '0';              -- Burst mode: suppress output until dump
+    dump_ready     <= streamer_ready when dump_active = '1' else '0';
+  end generate;
 
-  streamer_data  <= adc_sample_data;
-  streamer_valid <= adc_sample_valid;
+  g_no_capture : if not C_CAPTURE_ENABLED generate
+    streamer_data  <= adc_sample_data;
+    streamer_valid <= adc_sample_valid;
+    dump_active    <= '0';
+    dump_done      <= '0';
+  end generate;
 
-  -- p_extra_newline : process(sysclk_pd)
-  -- begin
-  --   if rising_edge(sysclk_pd) then
-  --     if rst = '1' then
-  --       send_extra_lf  <= '0';
-  --       extra_lf_state <= "00";
-  --     else
-  --       send_extra_lf <= '0';           -- Default: single cycle pulse
+  p_extra_newline : process(sysclk_pd)
+  begin
+    if rising_edge(sysclk_pd) then
+      if rst = '1' then
+        send_extra_lf  <= '0';
+        extra_lf_state <= "00";
+      else
+        send_extra_lf <= '0';           -- Default: single cycle pulse
 
-  --       case extra_lf_state is
-  --         when "00" =>                  -- Idle: wait for dump_done
-  --           if dump_done = '1' then
-  --             extra_lf_state <= "01";
-  --           end if;
+        case extra_lf_state is
+          when "00" =>                  -- Idle: wait for dump_done
+            if dump_done = '1' then
+              extra_lf_state <= "01";
+            end if;
 
-  --         when "01" =>                  -- Send LF: wait for UART ready
-  --           if uart_tx_ready = '1' then
-  --             send_extra_lf  <= '1';
-  --             extra_lf_state <= "10";
-  --           end if;
+          when "01" =>                  -- Send LF: wait for UART ready
+            if uart_tx_ready = '1' then
+              send_extra_lf  <= '1';
+              extra_lf_state <= "10";
+            end if;
 
-  --         when "10" =>                  -- Wait for UART to accept LF
-  --           if uart_tx_ready = '1' then
-  --             extra_lf_state <= "00";
-  --           end if;
+          when "10" =>                  -- Wait for UART to accept LF
+            if uart_tx_ready = '1' then
+              extra_lf_state <= "00";
+            end if;
 
-  --         when others =>
-  --           extra_lf_state <= "00";
-  --       end case;
-  --     end if;
-  --   end if;
-  -- end process;
+          when others =>
+            extra_lf_state <= "00";
+        end case;
+      end if;
+    end if;
+  end process;
 
   i_uart_streamer : entity work.uart_sample_streamer
     generic map(
@@ -380,13 +401,9 @@ begin
       ready         => streamer_ready
     );
 
-  uart_tx_data      <= streamer_tx_data;
-  uart_tx_valid     <= streamer_tx_valid;
-  streamer_tx_ready <= uart_tx_ready;
-
-  -- uart_tx_data      <= x"0A" when send_extra_lf = '1' else streamer_tx_data;
-  -- uart_tx_valid     <= '1' when send_extra_lf = '1' else streamer_tx_valid;
-  -- streamer_tx_ready <= uart_tx_ready when send_extra_lf = '0' else '0';
+  uart_tx_data      <= x"0A" when send_extra_lf = '1' else streamer_tx_data;
+  uart_tx_valid     <= '1' when send_extra_lf = '1' else streamer_tx_valid;
+  streamer_tx_ready <= uart_tx_ready when send_extra_lf = '0' else '0';
 
   -- uart_tx_data  <= (others => '0');
   -- uart_tx_valid <= '0';

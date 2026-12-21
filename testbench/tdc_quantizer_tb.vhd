@@ -15,7 +15,10 @@ library fpga_lib;
 use fpga_lib.dsp_utils_pkg.all;
 
 entity tdc_quantizer_tb is
-  generic(runner_cfg : string);
+  generic(
+    runner_cfg      : string;
+    GC_ONES_COUNT   : boolean := true -- DUT fine-code decoder: ones counter or leading run
+  );
 end entity;
 
 architecture behavioral of tdc_quantizer_tb is
@@ -40,7 +43,8 @@ begin
   i_dut : entity work.tdc_quantizer
     generic map(
       GC_TDL_LENGTH       => C_TAPS,
-      GC_SIM_TAP_DELAY_PS => C_TAP_PS
+      GC_SIM_TAP_DELAY_PS => C_TAP_PS,
+      GC_TDL_ONES_COUNT   => GC_ONES_COUNT
     )
     port map(
       clk       => clk,
@@ -92,7 +96,9 @@ begin
     end loop;
 
     -- Chatter: three transitions within one clock cycle (2200, 1500, 500 ps before
-    -- the edge). The fine code must report only the most recent one.
+    -- the edge). The leading-run decoder reports only the most recent one (20 taps);
+    -- the ones counter counts every tap showing the new level: 0-500 ps and
+    -- 1500-2200 ps, i.e. 20 + 28 = 48 taps.
     v_target := edge_cnt + 4;
     comp_in  <= transport not comp_in after 4 * C_PERIOD - 2200 ps;
     comp_in  <= transport comp_in after 4 * C_PERIOD - 1500 ps;
@@ -100,7 +106,12 @@ begin
     wait until rising_edge(clk) and event = '1' for 20 * C_PERIOD;
     check_equal(event, '1', "event missing for chatter");
     check_equal(to_integer(phase_out), v_target mod 8, "phase tag, chatter");
-    check(abs (to_integer(fine) - 20) <= 1, "chatter fine code " & integer'image(to_integer(fine)) & " expected 20");
+    if GC_ONES_COUNT then
+      v_exp := 48;
+    else
+      v_exp := 20;
+    end if;
+    check(abs (to_integer(fine) - v_exp) <= 1, "chatter fine code " & integer'image(to_integer(fine)) & " expected " & integer'image(v_exp));
     wait until rising_edge(clk) and event = '1' for 10 * C_PERIOD;
     check_equal(event, '0', "spurious event after chatter");
 

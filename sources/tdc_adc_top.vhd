@@ -41,6 +41,7 @@ entity tdc_adc_top is
                                             -- GC_TDL_AUTO_CAL this is the lower bound of the estimate
     GC_TDL_AUTO_CAL       : boolean  := true; -- Track taps per cycle as the largest fine code seen
     GC_TDL_STRIDE         : positive := 1; -- Hardware: carry-chain bits per sampled tap
+    GC_TDL_ONES_COUNT     : boolean  := true; -- TDC fine code: ones counter (else leading run)
     GC_SIM_TAP_DELAY_PS   : natural  := 0; -- Simulation-only tap delay (0 for synthesis)
     GC_SIM_WIDE_TAP_EVERY : natural  := 0; -- Simulation-only: every Nth tap is 4x slower (0 = uniform)
     GC_LEAK_Q16           : natural  := 1311; -- lam * 2^16, lam = 20 ns / (1 kOhm * 1 nF)
@@ -94,11 +95,18 @@ architecture rtl of tdc_adc_top is
   signal tdc_fine  : unsigned(C_FW - 1 downto 0);
 
   -- Taps-per-cycle tracking and gain K = 2^(C_F + C_FINE_SH) / taps
+  constant C_QF    : positive := 5;     -- Quantile tracker: settles where 2^-C_QF of events lie above. On the board
+                                        -- ~3% of events show chatter (a second transition in the line) above the
+                                        -- true taps per cycle; 2^-5 sits just above that tail.
+  signal peak_acc  : unsigned(C_FW + C_QF - 1 downto 0) := shift_left(to_unsigned(C_TAPS0, C_FW + C_QF), C_QF);
   signal fine_peak : unsigned(C_FW - 1 downto 0) := to_unsigned(C_TAPS0, C_FW);
   signal taps_use  : unsigned(C_FW - 1 downto 0) := to_unsigned(C_TAPS0, C_FW);
   signal taps_div  : unsigned(C_FW - 1 downto 0) := to_unsigned(C_TAPS0, C_FW);
   signal fine_gain : unsigned(C_FN_W - 1 downto 0) := to_unsigned(C_FINE_K, C_FN_W);
   signal div_busy  : std_logic := '0';
+  signal tu_chg    : std_logic := '0'; -- Registered 'estimate changed' and divider operands (400 MHz)
+  signal tu_d      : unsigned(C_FW - 1 downto 0) := to_unsigned(C_TAPS0, C_FW);
+  signal tu_num    : unsigned(C_FN_W - 1 downto 0) := (others => '0');
   signal div_cnt   : natural range 0 to C_FN_W := 0;
   signal div_rem   : unsigned(C_FW downto 0) := (others => '0');
   signal div_quo   : unsigned(C_FN_W - 1 downto 0) := (others => '0');
@@ -106,8 +114,7 @@ architecture rtl of tdc_adc_top is
   signal tdl_sat   : std_logic := '0';
   signal cal_ev    : std_logic := '0';
   signal cal_ok    : std_logic := '0';
-  signal cal_inc   : std_logic := '0';
-  signal cal_diff  : signed(C_FW downto 0) := (others => '0');
+  signal cal_hi    : std_logic := '0';
 
   -- Last crossing of each period (clk_fast), kept raw: phase, fine code, DAC bit
   signal ev_r     : std_logic                    := '0';
@@ -205,6 +212,7 @@ begin
     generic map(
       GC_TDL_LENGTH       => GC_TDL_LENGTH,
       GC_TDL_STRIDE       => GC_TDL_STRIDE,
+      GC_TDL_ONES_COUNT   => GC_TDL_ONES_COUNT,
       GC_SIM_TAP_DELAY_PS => GC_SIM_TAP_DELAY_PS,
       GC_SIM_WIDE_EVERY   => GC_SIM_WIDE_TAP_EVERY
     )
@@ -222,15 +230,21 @@ begin
   -- ========================================================================
   -- Taps per clk_fast cycle. Every detected transition entered the delay line
   -- after the previous clock edge, so its fine code is at most one cycle worth
-  -- of taps; the largest code seen is therefore the taps per cycle. Starting
-  -- from GC_TDL_TAPS_PER_CYCLE (lower bound) the estimate climbs towards it
-  -- (and follows process/voltage/temperature upwards). The tap -> fraction
-  -- gain is recomputed with a sequential divider whenever the estimate changes.
+  -- of taps; the top of the fine-code distribution is the taps per cycle.
+  -- A stochastic quantile tracker follows it: +1 tap for every event above
+  -- the estimate, -2^-C_QF tap for every event at or below it, so it settles
+  -- where ~2^-C_QF of the events lie above (~97th percentile). Unlike a
+  -- peak detector it is not stalled by empty or ultra-wide carry-chain bins,
+  -- a single outlier moves it by one tap only, and it follows
+  -- process/voltage/temperature both ways. GC_TDL_TAPS_PER_CYCLE is the
+  -- start value and lower bound. The tap -> fraction gain is recomputed with
+  -- a sequential divider whenever the estimate changes.
   -- ========================================================================
   p_tap_cal : process(clk_fast)
   begin
     if rising_edge(clk_fast) then
       if rst_fast = '1' then
+        peak_acc  <= shift_left(to_unsigned(C_TAPS0, C_FW + C_QF), C_QF);
         fine_peak <= to_unsigned(C_TAPS0, C_FW);
         taps_use  <= to_unsigned(C_TAPS0, C_FW);
         taps_div  <= to_unsigned(C_TAPS0, C_FW);
@@ -238,23 +252,29 @@ begin
         div_busy  <= '0';
         tdl_sat   <= '0';
         cal_ev    <= '0';
-        cal_inc   <= '0';
+        cal_hi    <= '0';
       else
-        -- Climb one tap per event landing just above the estimate; isolated
-        -- outliers (e.g. sub-tap comparator glitches) cannot make it jump.
-        -- Two stages for 400 MHz: the difference uses the previous estimate,
-        -- so the cycle after an increment is skipped.
-        cal_ev   <= tdc_event;
-        cal_diff <= signed(resize(tdc_fine, C_FW + 1)) - signed(resize(fine_peak, C_FW + 1));
-        cal_ok   <= '0';
+        -- Two stages for 400 MHz: compare against the registered estimate,
+        -- then update the fractional accumulator.
+        cal_ev <= tdc_event;
+        cal_hi <= '0';
+        if tdc_fine > fine_peak then
+          cal_hi <= '1';
+        end if;
+        cal_ok <= '0';
         if tdc_fine < GC_TDL_LENGTH then
           cal_ok <= '1';
         end if;
-        cal_inc <= '0';
-        if cal_ev = '1' and cal_ok = '1' and cal_inc = '0' and cal_diff >= 1 and cal_diff <= 8 then
-          fine_peak <= fine_peak + 1;
-          cal_inc   <= '1';
+        if cal_ev = '1' then
+          if cal_hi = '1' then
+            if peak_acc(C_FW + C_QF - 1 downto C_QF) < GC_TDL_LENGTH then
+              peak_acc <= peak_acc + 2 ** C_QF;
+            end if;
+          elsif peak_acc(C_FW + C_QF - 1 downto C_QF) > C_TAPS0 then
+            peak_acc <= peak_acc - 1;
+          end if;
         end if;
+        fine_peak <= peak_acc(C_FW + C_QF - 1 downto C_QF);
         if cal_ev = '1' and cal_ok = '0' then
           tdl_sat <= '1';
         end if;
@@ -263,10 +283,17 @@ begin
         end if;
 
         -- Restoring division: fine_gain = (2^(C_F+C_FINE_SH) + taps/2) / taps
+        -- Operands registered one cycle ahead (all three from the same taps_use)
+        tu_d   <= taps_use;
+        tu_num <= to_unsigned(2 ** (C_F + C_FINE_SH), C_FN_W) + resize(taps_use(C_FW - 1 downto 1), C_FN_W);
+        tu_chg <= '0';
+        if taps_use /= taps_div then
+          tu_chg <= '1';
+        end if;
         if div_busy = '0' then
-          if taps_use /= taps_div then
-            taps_div <= taps_use;
-            div_num  <= to_unsigned(2 ** (C_F + C_FINE_SH), C_FN_W) + resize(taps_use(C_FW - 1 downto 1), C_FN_W);
+          if tu_chg = '1' then
+            taps_div <= tu_d;
+            div_num  <= tu_num;
             div_rem  <= (others => '0');
             div_quo  <= (others => '0');
             div_cnt  <= C_FN_W;
